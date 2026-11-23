@@ -29,7 +29,7 @@ use br_primitives::{
 };
 
 use crate::{
-	price_source::{FetchMode, PriceFetchers},
+	price_source::{FetchMode, PriceFetchers, volume_weighted_prices},
 	traits::{PeriodicWorker, PriceFetcher},
 };
 
@@ -244,64 +244,21 @@ where
 			.collect();
 		let results = futures::future::join_all(futures).await;
 
-		// (volume weighted price sum, total volume)
-		let mut volume_weighted: BTreeMap<String, (U256, U256)> = BTreeMap::new();
+		let mut prices = volume_weighted_prices(results.iter().flatten());
+		if prices.is_empty() {
+			return Err(Error);
+		}
 
-		for result in results {
-			if let Ok(tickers) = result {
-				tickers.iter().for_each(|(symbol, price_response)| {
-					if !price_response.volume.is_zero() {
-						if let Some(value) = volume_weighted.get_mut(symbol) {
-							value.0 += price_response.price * price_response.volume;
-							value.1 += price_response.volume;
-						} else {
-							volume_weighted.insert(
-								symbol.clone(),
-								(
-									price_response.price * price_response.volume,
-									price_response.volume,
-								),
-							);
-						}
-					}
+		if mode == FetchMode::Standard {
+			for stable in ["USDC", "USDT", "DAI"] {
+				prices.entry(stable.into()).or_insert(PriceResponse {
+					price: parse_ether("1").unwrap(),
+					volume: U256::from(1),
 				});
 			}
 		}
 
-		if volume_weighted.is_empty() {
-			return Err(Error);
-		}
-
-		match mode {
-			FetchMode::Standard => {
-				if !volume_weighted.contains_key("USDC") {
-					volume_weighted
-						.insert("USDC".into(), (parse_ether("1").unwrap(), U256::from(1)));
-				}
-				if !volume_weighted.contains_key("USDT") {
-					volume_weighted
-						.insert("USDT".into(), (parse_ether("1").unwrap(), U256::from(1)));
-				}
-				if !volume_weighted.contains_key("DAI") {
-					volume_weighted
-						.insert("DAI".into(), (parse_ether("1").unwrap(), U256::from(1)));
-				}
-			},
-			FetchMode::Dedicated(_) => {},
-		}
-
-		Ok(volume_weighted
-			.into_iter()
-			.map(|(symbol, (volume_weighted_sum, total_volume))| {
-				(
-					symbol,
-					PriceResponse {
-						price: volume_weighted_sum / total_volume,
-						volume: total_volume,
-					},
-				)
-			})
-			.collect())
+		Ok(prices)
 	}
 
 	/// Initialize price fetchers. Can't move into new().
@@ -410,7 +367,16 @@ where
 				);
 				return;
 			}
-			oid_bytes_list.push(*self.asset_oid.get(symbol.as_str()).unwrap());
+			let Some(oid) = self.asset_oid.get(symbol.as_str()) else {
+				log::warn!(
+					target: &self.client.get_chain_name(),
+					"-[{}] ⚠️  Skipping {}: no oracle id.",
+					sub_display_format(SUB_LOG_TARGET),
+					symbol,
+				);
+				return;
+			};
+			oid_bytes_list.push(*oid);
 			price_bytes_list.push(price_response.price.into());
 		});
 

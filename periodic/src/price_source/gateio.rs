@@ -1,13 +1,12 @@
 use std::{collections::BTreeMap, fmt::Error};
 
-use alloy::primitives::utils::parse_ether;
-use eyre::Result;
+use eyre::{Result, eyre};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 
 use br_primitives::periodic::PriceResponse;
 
-use crate::traits::PriceFetcher;
+use crate::{price_source::parse_unsigned_ether, traits::PriceFetcher};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GateioResponse {
@@ -33,11 +32,12 @@ impl PriceFetcher for GateioPriceFetcher {
 		url.query_pairs_mut()
 			.append_pair("currency_pair", (symbol.clone() + "_USDT").as_str());
 
-		let res = self._send_request(url).await?[0].clone();
+		let response = self._send_request(url).await?;
+		let res = response.first().ok_or_else(|| eyre!("empty Gate.io ticker response"))?;
 
 		Ok(PriceResponse {
-			price: parse_ether(&res.last).unwrap(),
-			volume: parse_ether(&res.base_volume).unwrap(),
+			price: parse_unsigned_ether(&res.last)?,
+			volume: parse_unsigned_ether(&res.base_volume)?,
 		})
 	}
 
@@ -45,17 +45,21 @@ impl PriceFetcher for GateioPriceFetcher {
 		let response = self._send_request(self.base_url.join("spot/tickers")?).await?;
 
 		let mut ret = BTreeMap::new();
-		response.iter().for_each(|ticker| {
-			if self.symbols.contains(&ticker.currency_pair) {
-				ret.insert(
-					ticker.currency_pair.replace("BIFIF_USDT", "BIFI").replace("_USDT", ""),
-					PriceResponse {
-						price: parse_ether(&ticker.last).unwrap(),
-						volume: parse_ether(&ticker.base_volume).unwrap(),
-					},
-				);
+		for ticker in &response {
+			if !self.symbols.contains(&ticker.currency_pair) {
+				continue;
 			}
-		});
+			// a malformed field drops this pair for the round instead of panicking the task
+			let (Ok(price), Ok(volume)) =
+				(parse_unsigned_ether(&ticker.last), parse_unsigned_ether(&ticker.base_volume))
+			else {
+				continue;
+			};
+			ret.insert(
+				ticker.currency_pair.replace("BIFIF_USDT", "BIFI").replace("_USDT", ""),
+				PriceResponse { price, volume },
+			);
+		}
 
 		Ok(ret)
 	}
