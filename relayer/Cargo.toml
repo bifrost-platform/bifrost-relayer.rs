@@ -30,6 +30,8 @@ aws-sdk-kms = { workspace = true }
 aws-config = { workspace = true }
 sp-core = { workspace = true }
 url = { workspace = true }
+# Version floor for every TLS client in the binary (see workspace Cargo.toml).
+rustls-webpki = { workspace = true }
 
 # Bifrost Relayer
 br-cli = { path = "../client/cli", default-features = false }

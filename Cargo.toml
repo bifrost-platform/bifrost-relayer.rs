@@ -47,6 +47,8 @@ url = "2.5.8"
 array-bytes = "9.3.0"
 eyre = "0.6"
 tower = "0.5.3"
+# Version floor only (not used directly): RUSTSEC-2026-0382, distrusted emSign intermediates.
+rustls-webpki = { version = "0.103.16", default-features = false }
 
 serde_yaml = "0.9.34"
 serde = "1.0.228"
