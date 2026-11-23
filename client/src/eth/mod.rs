@@ -17,8 +17,12 @@ use br_primitives::{
 };
 
 use alloy::{
-	consensus::{BlockHeader, Transaction, TxType, Typed2718},
-	eips::{BlockNumberOrTag, eip1559::Eip1559Estimation},
+	consensus::{BlockHeader, Transaction, TxEnvelope, TxType, transaction::SignerRecoverable},
+	eips::{
+		BlockNumberOrTag,
+		eip1559::Eip1559Estimation,
+		eip2718::{Decodable2718, Encodable2718},
+	},
 	network::{
 		BlockResponse, Network, NetworkTransactionBuilder, TransactionBuilder, TransactionResponse,
 	},
@@ -387,25 +391,47 @@ where
 			return Ok(());
 		}
 
+		// the provider controls the txpool listing, so an entry is re-signed only if it carries
+		// this relayer's own signature for this chain, and is rebuilt from that signed envelope.
+		let chain_id = self.chain_id();
 		let mut transactions = pending
 			.into_values()
-			.map(|tx| {
+			.filter_map(|tx| {
+				let Some(envelope) = own_txpool_entry(tx.as_ref(), address, chain_id) else {
+					log::warn!(
+						target: &self.get_chain_name(),
+						"-[{}] Skipping txpool entry {} (not signed by {} for chain {})",
+						sub_display_format(SUB_LOG_TARGET),
+						tx.tx_hash(),
+						address,
+						chain_id,
+					);
+					return None;
+				};
+				let Some(to) = envelope.to() else {
+					log::warn!(
+						target: &self.get_chain_name(),
+						"-[{}] Skipping txpool entry {} (no destination)",
+						sub_display_format(SUB_LOG_TARGET),
+						tx.tx_hash(),
+					);
+					return None;
+				};
 				let mut request = N::TransactionRequest::default()
 					.with_from(address)
-					.with_to(tx.to().unwrap())
-					.with_input(tx.input().clone())
-					.with_nonce(tx.nonce())
-					.with_gas_limit(tx.gas_limit());
-				if tx.is_eip1559() {
-					request.set_max_fee_per_gas(
-						TransactionResponse::max_fee_per_gas(&tx).unwrap_or(0),
+					.with_to(to)
+					.with_input(envelope.input().clone())
+					.with_nonce(envelope.nonce())
+					.with_gas_limit(envelope.gas_limit());
+				if envelope.is_eip1559() {
+					request.set_max_fee_per_gas(envelope.max_fee_per_gas());
+					request.set_max_priority_fee_per_gas(
+						envelope.max_priority_fee_per_gas().unwrap_or(0),
 					);
-					request
-						.set_max_priority_fee_per_gas(tx.max_priority_fee_per_gas().unwrap_or(0));
 				} else {
-					request.set_gas_price(TransactionResponse::gas_price(&tx).unwrap_or(0));
+					request.set_gas_price(envelope.gas_price().unwrap_or(0));
 				}
-				request
+				Some(request)
 			})
 			.collect::<VecDeque<_>>();
 		transactions.make_contiguous().sort_by_key(|a| a.nonce().unwrap());
@@ -1037,6 +1063,19 @@ pub fn send_transaction<F, P, N: Network>(
 	});
 }
 
+/// Decodes a txpool entry as an Ethereum envelope and returns it only if `signer` signed it for
+/// `chain_id`. Entries of unknown types, other signers or other chains (the relayer key is shared
+/// across chains) yield `None`.
+fn own_txpool_entry<E: Encodable2718>(
+	entry: &E,
+	signer: Address,
+	chain_id: ChainId,
+) -> Option<TxEnvelope> {
+	let envelope = TxEnvelope::decode_2718(&mut entry.encoded_2718().as_slice()).ok()?;
+	(envelope.chain_id() == Some(chain_id) && envelope.recover_signer().ok()? == signer)
+		.then_some(envelope)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1130,5 +1169,85 @@ mod tests {
 		// zero base fee (BSC): left to alloy's estimate
 		let history = FeeHistory { base_fee_per_gas: vec![0, 0], ..Default::default() };
 		assert_eq!(estimate_from(&history), None);
+	}
+
+	fn signed_tx(
+		signer: &alloy::signers::local::PrivateKeySigner,
+		chain_id: Option<ChainId>,
+		to: alloy::primitives::TxKind,
+	) -> TxEnvelope {
+		use alloy::{consensus::SignableTransaction, network::TxSignerSync};
+		let mut tx = alloy::consensus::TxLegacy {
+			chain_id,
+			nonce: 7,
+			gas_price: 1_000_000_000,
+			gas_limit: 100_000,
+			to,
+			input: vec![0xab, 0xcd].into(),
+			..Default::default()
+		};
+		let signature = signer.sign_transaction_sync(&mut tx).unwrap();
+		tx.into_signed(signature).into()
+	}
+
+	#[test]
+	fn txpool_entries_are_reused_only_when_signed_by_the_relayer_for_this_chain() {
+		use alloy::{primitives::TxKind, signers::local::PrivateKeySigner};
+		let relayer = PrivateKeySigner::random();
+		let other = PrivateKeySigner::random();
+		let dest = TxKind::Call(address!("0x24d0fff5601e50647f791607b1c2b6c1e0360326"));
+
+		let own = signed_tx(&relayer, Some(1), dest);
+		let reused = own_txpool_entry(&own, relayer.address(), 1).unwrap();
+		assert_eq!(reused.to(), dest.to().copied());
+		assert_eq!(reused.input().as_ref(), [0xab, 0xcd]);
+
+		// forged by the provider: another key's signature
+		assert!(
+			own_txpool_entry(&signed_tx(&other, Some(1), dest), relayer.address(), 1).is_none()
+		);
+		// the relayer's own transaction from another chain
+		assert!(
+			own_txpool_entry(&signed_tx(&relayer, Some(2), dest), relayer.address(), 1).is_none()
+		);
+		// pre-EIP-155 signature with no chain id
+		assert!(own_txpool_entry(&signed_tx(&relayer, None, dest), relayer.address(), 1).is_none());
+		// contract creation passes the signature check; flush_txpool skips it for having no `to`
+		let create =
+			own_txpool_entry(&signed_tx(&relayer, Some(1), TxKind::Create), relayer.address(), 1);
+		assert_eq!(create.unwrap().to(), None);
+	}
+
+	#[test]
+	fn txpool_entry_from_field_is_not_trusted() {
+		use alloy::{
+			consensus::transaction::Recovered,
+			network::AnyNetwork,
+			primitives::TxKind,
+			rpc::types::{Transaction as RpcTransaction, TransactionInfo},
+			signers::local::PrivateKeySigner,
+		};
+		let relayer = PrivateKeySigner::random();
+		let other = PrivateKeySigner::random();
+		let dest = TxKind::Call(address!("0x24d0fff5601e50647f791607b1c2b6c1e0360326"));
+		// the relayer's network type, decoded from the JSON a provider returns
+		let as_response = |envelope: TxEnvelope, claimed_from: Address| {
+			let rpc = RpcTransaction::from_transaction(
+				Recovered::new_unchecked(envelope, claimed_from),
+				TransactionInfo::default(),
+			);
+			serde_json::from_value::<<AnyNetwork as Network>::TransactionResponse>(
+				serde_json::to_value(rpc).unwrap(),
+			)
+			.unwrap()
+		};
+
+		// a provider labels another key's transaction with the relayer's address
+		let forged = as_response(signed_tx(&other, Some(1), dest), relayer.address());
+		assert_eq!(forged.from(), relayer.address());
+		assert!(own_txpool_entry(forged.as_ref(), relayer.address(), 1).is_none());
+
+		let genuine = as_response(signed_tx(&relayer, Some(1), dest), relayer.address());
+		assert!(own_txpool_entry(genuine.as_ref(), relayer.address(), 1).is_some());
 	}
 }
