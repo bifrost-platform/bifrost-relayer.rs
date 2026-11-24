@@ -1,5 +1,4 @@
 Dockerfile
-Cargo.lock
 media
 target
 LICENSE
@@ -9,3 +8,6 @@ rustfmt.toml
 .git
 .github
 .gitignore
+# local secrets: keystores and filled-in configs must never enter an image
+keys/
+**/*.local.yaml
