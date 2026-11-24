@@ -12,6 +12,16 @@ pub struct PasswordKeypairStorage {
 
 impl PasswordKeypairStorage {
 	pub fn new(path: String, network: Network, secret: Option<SecretString>) -> Arc<RwLock<Self>> {
+		if secret.is_none() {
+			log::warn!(
+				target: LOG_TARGET,
+				"-[{}] ⚠️  No keystore password or KMS key is configured: Bitcoin vault private keys \
+				 in {} are stored and read as plain hex. Set keystore_config.password or \
+				 keystore_config.kms_key_id.",
+				sub_display_format(SUB_LOG_TARGET),
+				path,
+			);
+		}
 		Arc::new(RwLock::new(Self { inner: KeystoreContainer::new(path, network), secret }))
 	}
 }
@@ -69,7 +79,14 @@ impl KeypairStorageT for PasswordKeypairStorage {
 
 				encrypted_key
 			},
-			_ => key.to_vec(),
+			_ => {
+				log::warn!(
+					target: LOG_TARGET,
+					"-[{}] ⚠️  Storing a Bitcoin vault private key unencrypted (no keystore credential)",
+					sub_display_format(SUB_LOG_TARGET),
+				);
+				key.to_vec()
+			},
 		}
 	}
 
