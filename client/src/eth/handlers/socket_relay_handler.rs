@@ -1289,11 +1289,15 @@ where
 			if latest_block.saturating_sub(block_number) < block_confirmations
 				&& self.should_process_immediately(&log) != Some(true)
 			{
-				self.pending_events.write().await.push(PendingEvent {
-					log,
-					block_number,
-					absent_checks: 0,
+				let mut pending = self.pending_events.write().await;
+				// a restart after a partly failed bootstrap replays logs it already queued
+				let queued = pending.iter().any(|event| {
+					event.log.transaction_hash == log.transaction_hash
+						&& event.log.inner == log.inner
 				});
+				if !queued {
+					pending.push(PendingEvent { log, block_number, absent_checks: 0 });
+				}
 				continue;
 			}
 			self.process_confirmed_log(&log, true).await?;
