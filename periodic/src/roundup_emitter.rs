@@ -48,6 +48,8 @@ where
 	handle: SpawnTaskHandle,
 	/// Whether to enable debug mode.
 	debug_mode: bool,
+	/// Whether this worker has finished (or skipped) its bootstrap in this process.
+	bootstrapped: bool,
 }
 
 #[async_trait::async_trait]
@@ -63,10 +65,14 @@ where
 	async fn run(&mut self) -> Result<()> {
 		self.current_round = self.get_latest_round().await?;
 
-		let should_bootstrap = self.is_before_bootstrap_state(BootstrapState::NormalStart).await;
+		// bootstrap at most once per process: after this worker moved the chains from Phase1 to
+		// Phase2, a restarted bootstrap would wait for Phase1 forever
+		let should_bootstrap =
+			!self.bootstrapped && self.is_before_bootstrap_state(BootstrapState::NormalStart).await;
 		if should_bootstrap {
 			self.bootstrap().await?;
 		}
+		self.bootstrapped = true;
 
 		loop {
 			self.wait_until_next_time().await;
@@ -123,6 +129,7 @@ where
 			bootstrap_shared_data,
 			handle,
 			debug_mode,
+			bootstrapped: false,
 		}
 	}
 
@@ -275,7 +282,9 @@ where
 		let mut next_poll_round = get_next_poll_round().await?;
 
 		loop {
-			if next_poll_round == self.current_round + U256::from(1) {
+			// `> current_round`, not `== current_round + 1`: rounds committed after the snapshot
+			// taken in run() would otherwise spin here forever; run() handles them after bootstrap
+			if next_poll_round > self.current_round {
 				// If RoundUp reached to latest round, escape loop
 				break;
 			} else if next_poll_round <= self.current_round {
