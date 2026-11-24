@@ -721,7 +721,7 @@ where
 			// Cache the fetched logs so SocketRelayHandler can reuse them without
 			// issuing a duplicate eth_getLogs for the same block range.
 			self.bootstrap_shared_data
-				.set_bootstrap_socket_logs(self.client.chain_id(), logs.clone())
+				.set_bootstrap_socket_logs(self.client.chain_id(), to_block, logs.clone())
 				.await;
 		}
 

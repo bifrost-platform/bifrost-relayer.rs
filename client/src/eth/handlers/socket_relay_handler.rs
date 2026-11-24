@@ -1278,15 +1278,16 @@ where
 	async fn bootstrap(&self) -> Result<()> {
 		self.wait_for_bootstrap_state(BootstrapState::BootstrapSocketRelay).await?;
 
-		let logs = self.get_bootstrap_events().await?;
-		// The replay window ends at the chain head. Logs not yet `block_confirmations` deep wait
-		// in the live confirmation queue (and get its on-chain re-check), exactly as if they
-		// had been seen live; deeper ones are processed now.
-		let latest_block = self.client.get_block_number().await?;
+		// The replay window ends at `fetched_at`, the chain head when the logs were fetched
+		// (possibly by SocketQueuePoller, a while ago). Logs not yet `block_confirmations` deep
+		// then wait in the live confirmation queue (and get its on-chain re-check), exactly as if
+		// they had been seen live; deeper ones are processed now. Measuring against the head of
+		// now would skip the re-check for a shallow log that a reorg removed since.
+		let (fetched_at, logs) = self.bootstrap_events_with_head().await?;
 		let block_confirmations = self.client.metadata.block_confirmations;
 		for log in logs {
-			let block_number = log.block_number.unwrap_or(latest_block);
-			if latest_block.saturating_sub(block_number) < block_confirmations
+			let block_number = log.block_number.unwrap_or(fetched_at);
+			if fetched_at.saturating_sub(block_number) < block_confirmations
 				&& self.should_process_immediately(&log) != Some(true)
 			{
 				let mut pending = self.pending_events.write().await;
@@ -1313,6 +1314,17 @@ where
 	}
 
 	async fn get_bootstrap_events(&self) -> Result<Vec<Log>> {
+		Ok(self.bootstrap_events_with_head().await?.1)
+	}
+}
+
+impl<F, P, N: Network> SocketRelayHandler<F, P, N>
+where
+	F: TxFiller<N> + WalletProvider<N>,
+	P: Provider<N>,
+{
+	/// The bootstrap Socket logs and the chain head they were fetched at.
+	async fn bootstrap_events_with_head(&self) -> Result<(u64, Vec<Log>)> {
 		let chain_id = self.client.chain_id();
 
 		// Reuse logs cached by SocketQueuePoller (which runs first in
@@ -1323,14 +1335,14 @@ where
 				target: &self.client.get_chain_name(),
 				"-[{}] ⚙️  [Bootstrap mode] Reusing {} cached Socket events (no duplicate eth_getLogs)",
 				sub_display_format(SUB_LOG_TARGET),
-				cached.len(),
+				cached.1.len(),
 			);
 			return Ok(cached);
 		}
 
 		// Fallback: fetch directly when no cache is available (e.g. bootstrap
 		// ran without SocketQueuePoller, or cache was already consumed).
-		let mut logs = vec![];
+		let (mut fetched_at, mut logs) = (0, vec![]);
 
 		if let Some(bootstrap_config) = &self.bootstrap_shared_data.bootstrap_config {
 			let round_info = if self.client.metadata.is_native {
@@ -1350,6 +1362,7 @@ where
 			let latest_block_number = self.client.get_block_number().await?;
 			let mut from_block = latest_block_number.saturating_sub(bootstrap_offset_height);
 			let to_block = latest_block_number;
+			fetched_at = to_block;
 
 			log::warn!(
 				target: &self.client.get_chain_name(),
@@ -1384,7 +1397,7 @@ where
 			}
 		}
 
-		Ok(logs)
+		Ok((fetched_at, logs))
 	}
 }
 

@@ -201,9 +201,12 @@ pub trait KeypairStorageT: Send + Sync {
 	/// Sign the given PSBT.
 	async fn sign_psbt(&self, psbt: &mut Psbt) -> bool {
 		let before_sign = psbt.clone();
-		match self.sign_psbt_inner(psbt).await {
-			// nothing signed: no key of this relayer, or a key could not be read (logged)
-			Ok(keys) if keys.is_empty() => {},
+		let result = self.sign_psbt_inner(psbt).await;
+		let signed = psbt.inputs != before_sign.inputs;
+		match result {
+			// nothing signed: no key of this relayer, or a key could not be read (logged). Told
+			// by the PSBT, as rust-bitcoin maps every input even when it holds no key for it.
+			Ok(_) if !signed => {},
 			Ok(keys) => {
 				log::info!(
 					target: LOG_TARGET,
@@ -222,7 +225,7 @@ pub trait KeypairStorageT: Send + Sync {
 				);
 			},
 		}
-		psbt.inputs != before_sign.inputs
+		signed
 	}
 
 	async fn sign_psbt_inner(

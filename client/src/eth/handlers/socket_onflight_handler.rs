@@ -35,9 +35,10 @@ const SUB_LOG_TARGET: &str = "socket-onflight-handler";
 
 /// Consecutive confirmation checks that find the source transaction without the approved Socket
 /// log (none visible, a different one, or a reverted receipt) before a Standard transfer is
-/// given up. A lagging log index or one inconsistent provider answer clears up within a few
-/// Bifrost blocks; this is about a minute.
-const MAX_UNBACKED_CHECKS: u32 = 20;
+/// given up. One check per Bifrost block, so this is about five minutes: Bifrost RPC nodes have
+/// lagged about two minutes behind the heavy payout blocks after a roundup, and a load balancer
+/// can serve the receipt and the logs from nodes at different heights.
+const MAX_UNBACKED_CHECKS: u32 = 100;
 
 /// Message sent from SocketOnflightHandler to SocketRelayHandler.
 #[derive(Clone, Debug)]

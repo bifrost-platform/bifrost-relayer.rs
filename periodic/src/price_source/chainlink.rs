@@ -106,7 +106,10 @@ where
 							let price = price.into_raw();
 							let decimals = contract.decimals().call().await?;
 
-							let price = price * U256::from(10u128.pow((18 - decimals).into()));
+							let scale = 18u8.checked_sub(decimals).ok_or_else(|| {
+								eyre!("Chainlink {} has {} decimals, over 18", symbol_str, decimals)
+							})?;
+							let price = price * U256::from(10u128.pow(scale.into()));
 							let volume = get_chainlink_volume_weight(symbol_str)?;
 
 							Ok(PriceResponse { price, volume })
