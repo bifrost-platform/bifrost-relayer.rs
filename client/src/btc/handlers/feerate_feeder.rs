@@ -71,8 +71,9 @@ where
 		}
 	}
 
-	async fn initialize(&mut self) {
-		self.sub_client = Some(initialize_sub_client(self.bfc_client.get_url()).await);
+	async fn initialize(&mut self) -> Result<()> {
+		self.sub_client = Some(initialize_sub_client(self.bfc_client.get_url()).await?);
+		Ok(())
 	}
 
 	async fn fetch_fee_rate(&self) -> (u64, u64) {
@@ -290,7 +291,7 @@ where
 	P: Provider<N>,
 {
 	async fn run(&mut self) -> Result<()> {
-		self.initialize().await;
+		self.initialize().await?;
 		while let Some(Ok(msg)) = self.event_stream.next().await {
 			if !self.bfc_client.is_selected_relayer().await?
 				|| !self.is_target_event(msg.event_type)

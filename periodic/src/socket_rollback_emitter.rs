@@ -113,8 +113,8 @@ where
 			.await?;
 
 		if let (Some(src_request), Some(dst_request)) = (src_request, dst_request) {
-			let src_status = SocketEventStatus::from(&src_request.field[0]);
-			let dst_status = SocketEventStatus::from(&dst_request.field[0]);
+			let src_status = SocketEventStatus::try_from(&src_request.field[0])?;
+			let dst_status = SocketEventStatus::try_from(&dst_request.field[0])?;
 
 			match src_status {
 				SocketEventStatus::Committed | SocketEventStatus::Rollbacked => return Ok(true),
@@ -181,11 +181,11 @@ where
 
 	/// Tries to rollback the given socket message.
 	async fn try_rollback(&self, socket_msg: &Socket_Message) -> Result<()> {
-		let status = SocketEventStatus::from(socket_msg.status);
+		let status = SocketEventStatus::try_from(socket_msg.status)?;
 		match status {
 			SocketEventStatus::Requested => self.try_rollback_inbound(socket_msg).await,
 			SocketEventStatus::Accepted => self.try_rollback_outbound(socket_msg).await?,
-			_ => panic!("Trying rollback on an invalid socket event status"),
+			_ => return Err(eyre::eyre!("cannot roll back a {status:?} socket message")),
 		}
 
 		Ok(())

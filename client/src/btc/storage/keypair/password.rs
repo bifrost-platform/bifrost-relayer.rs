@@ -34,7 +34,7 @@ impl KeypairStorageT for PasswordKeypairStorage {
 		&self,
 		psbt: &mut Psbt,
 	) -> Result<SigningKeysMap, (SigningKeysMap, SigningErrors)> {
-		Ok(psbt.sign(self, &Secp256k1::new())?)
+		sign_all_or_nothing(self, psbt)
 	}
 
 	async fn keys(&self) -> Vec<Vec<u8>> {
@@ -50,7 +50,7 @@ impl KeypairStorageT for PasswordKeypairStorage {
 			.expect(KEYSTORE_INTERNAL_ERROR)
 	}
 
-	async fn encrypt_key(&self, key: &[u8]) -> Vec<u8> {
+	async fn encrypt_key(&self, key: &[u8]) -> Result<Vec<u8>> {
 		match &self.secret {
 			Some(secret) => {
 				// Generate a random nonce for AES-GCM
@@ -60,53 +60,59 @@ impl KeypairStorageT for PasswordKeypairStorage {
 				let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(
 					keccak256(secret.expose_secret().as_bytes()).as_slice(),
 				));
-				let ciphertext = cipher.encrypt(Nonce::from_slice(&nonce), key.as_ref()).unwrap();
+				let ciphertext = cipher
+					.encrypt(Nonce::from_slice(&nonce), key.as_ref())
+					.map_err(|_| eyre!(KEYSTORE_INTERNAL_ERROR))?;
 
 				// Combine nonce + ciphertext for storage
 				let mut encrypted_key = Vec::with_capacity(nonce.len() + ciphertext.len());
 				encrypted_key.extend_from_slice(&nonce);
 				encrypted_key.extend_from_slice(&ciphertext);
 
-				encrypted_key
+				Ok(encrypted_key)
 			},
-			_ => key.to_vec(),
+			_ => Ok(key.to_vec()),
 		}
 	}
 
-	async fn decrypt_key(&self, key: &[u8]) -> Vec<u8> {
+	async fn decrypt_key(&self, key: &[u8]) -> Result<Vec<u8>> {
 		match &self.secret {
 			Some(secret) => {
-				let nonce = &key[0..12];
-				let ciphertext = &key[12..];
+				if key.len() < 12 {
+					return Err(eyre!(KEYSTORE_DECRYPTION_ERROR));
+				}
+				let (nonce, ciphertext) = key.split_at(12);
 
 				// Decrypt the private key
 				let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(
 					keccak256(secret.expose_secret().as_bytes()).as_slice(),
 				));
-				cipher.decrypt(Nonce::from_slice(nonce), ciphertext.as_ref()).unwrap()
+				cipher
+					.decrypt(Nonce::from_slice(nonce), ciphertext)
+					.map_err(|_| eyre!(KEYSTORE_DECRYPTION_ERROR))
 			},
-			_ => key.to_vec(),
+			_ => Ok(key.to_vec()),
 		}
 	}
 
-	async fn insert_key(&self, public_key: &[u8], private_key: &[u8]) {
+	async fn insert_key(&self, public_key: &[u8], private_key: &[u8]) -> Result<()> {
 		self.inner
-			.db()
+			.try_db()?
 			.insert(ECDSA, &hex::encode(private_key), public_key)
-			.expect(KEYSTORE_INTERNAL_ERROR)
+			.map_err(|_| eyre!(KEYSTORE_INTERNAL_ERROR))
 	}
 
 	#[cfg(test)]
 	async fn test_get_key(
 		&self,
 		key_request: KeyRequest,
-	) -> Result<Option<PrivateKey>, GetKeyError> {
+	) -> Result<Option<PrivateKey>, KeystoreError> {
 		self.get_key(key_request, &Secp256k1::signing_only())
 	}
 }
 
 impl GetKey for PasswordKeypairStorage {
-	type Error = GetKeyError;
+	type Error = KeystoreError;
 
 	fn get_key<C: Signing>(
 		&self,
@@ -114,40 +120,15 @@ impl GetKey for PasswordKeypairStorage {
 		secp: &Secp256k1<C>,
 	) -> Result<Option<PrivateKey>, Self::Error> {
 		match key_request {
-			KeyRequest::Pubkey(pk) => {
-				match self.inner.db().raw_keystore_value::<AppPair>(
-					&AppPublic::from_slice(pk.inner.serialize().as_slice())
-						.expect(KEYSTORE_INTERNAL_ERROR),
-				) {
-					Ok(value) => {
-						if let Some(value) = value {
-							let decoded =
-								hex::decode(value.as_bytes()).expect(KEYSTORE_INTERNAL_ERROR);
-							let mut seed = if self.secret.is_some() {
-								tokio::task::block_in_place(|| {
-									tokio::runtime::Handle::current()
-										.block_on(self.decrypt_key(&decoded))
-								})
-							} else {
-								decoded
-							};
-							let private_key = PrivateKey::from_slice(&seed, self.inner.network)
-								.expect(KEYSTORE_INTERNAL_ERROR);
-							if private_key.public_key(secp) != pk {
-								panic!("{}", KEYSTORE_DECRYPTION_ERROR);
-							}
-							seed.zeroize();
-							Ok(Some(private_key))
-						} else {
-							Ok(None)
-						}
-					},
-					Err(err) => {
-						panic!("{:?}", err)
-					},
+			KeyRequest::Pubkey(pk) => read_private_key(&self.inner, pk, secp, |stored| {
+				if self.secret.is_none() {
+					return Ok(stored);
 				}
-			},
-			_ => Err(GetKeyError::NotSupported),
+				tokio::task::block_in_place(|| {
+					tokio::runtime::Handle::current().block_on(self.decrypt_key(&stored))
+				})
+			}),
+			_ => Err(KeystoreError::NotSupported),
 		}
 	}
 }

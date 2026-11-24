@@ -327,18 +327,8 @@ where
 	async fn fetch_registration_sets(
 		&self,
 	) -> Result<(BTreeSet<Address<NetworkUnchecked>>, BTreeSet<Address<NetworkUnchecked>>)> {
-		let vault_set: BTreeSet<Address<NetworkUnchecked>> = self
-			.get_vault_addresses()
-			.await?
-			.iter()
-			.map(|s| Address::from_str(s).unwrap())
-			.collect();
-		let refund_set: BTreeSet<Address<NetworkUnchecked>> = self
-			.get_refund_addresses()
-			.await?
-			.iter()
-			.map(|s| Address::from_str(s).unwrap())
-			.collect();
+		let vault_set = parse_addresses(&self.get_vault_addresses().await?);
+		let refund_set = parse_addresses(&self.get_refund_addresses().await?);
 
 		Ok((vault_set, refund_set))
 	}
@@ -612,6 +602,29 @@ where
 	Ok(Some(blocks))
 }
 
+/// Parses the registration pool's address strings. The precompile answers the system vault slot
+/// with an empty string while that vault is absent or pending, so empty strings are skipped;
+/// any other unparseable string is skipped with a warning instead of panicking the task.
+fn parse_addresses(addresses: &[String]) -> BTreeSet<Address<NetworkUnchecked>> {
+	addresses
+		.iter()
+		.filter(|address| !address.is_empty())
+		.filter_map(|address| match Address::from_str(address) {
+			Ok(address) => Some(address),
+			Err(error) => {
+				log::warn!(
+					target: LOG_TARGET,
+					"-[{}] ⚠️  Skipping unparseable vault/refund address {:?}: {}",
+					sub_display_format(SUB_LOG_TARGET),
+					address,
+					error
+				);
+				None
+			},
+		})
+		.collect()
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -670,5 +683,14 @@ mod tests {
 	#[tokio::test]
 	async fn skips_a_tip_off_the_canonical_chain() {
 		assert_eq!(range(&[(12, 3)], 13, &[1, 2, 3, 4], -1).await, None);
+	}
+
+	#[test]
+	fn empty_or_invalid_vault_addresses_are_skipped() {
+		let valid = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
+		// the system vault slot is "" while that vault is absent or pending
+		let parsed = parse_addresses(&[valid.into(), "".into(), "not-an-address".into()]);
+		assert_eq!(parsed.len(), 1);
+		assert!(parsed.contains(&Address::from_str(valid).unwrap()));
 	}
 }

@@ -57,7 +57,20 @@ where
 	}
 
 	async fn initialize(&mut self) {
-		self.sub_client = Some(initialize_sub_client(self.bfc_client.get_url()).await);
+		// this task has no restart loop, so retry here instead of returning (or panicking)
+		let sub_client = loop {
+			match initialize_sub_client(self.bfc_client.get_url()).await {
+				Ok(sub_client) => break sub_client,
+				Err(error) => {
+					log::error!(
+						target: &self.bfc_client.get_chain_name(),
+						"-[keypair-migrator] {error}. Retrying in {DEFAULT_CALL_RETRY_INTERVAL_MS} ms",
+					);
+					tokio::time::sleep(Duration::from_millis(DEFAULT_CALL_RETRY_INTERVAL_MS)).await;
+				},
+			}
+		};
+		self.sub_client = Some(sub_client);
 
 		match self.get_service_state().await {
 			ServiceState::Normal

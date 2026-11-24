@@ -207,6 +207,12 @@ where
 
 	/// Process a confirmed Socket event log.
 	async fn process_confirmed_log(&self, log: &Log, _is_bootstrap: bool) -> Result<()> {
+		// every action below is a signed vote; an unselected relayer (zero default address) has
+		// no signer to vote with
+		if self.client.address().await.is_zero() {
+			return Ok(());
+		}
+
 		match log.log_decode::<Socket>() {
 			Ok(decoded_log) => {
 				let msg = decoded_log.inner.data.msg.clone();
@@ -215,7 +221,17 @@ where
 					return Ok(());
 				}
 
-				let status = SocketEventStatus::from(msg.status);
+				// the contracts never emit an unknown status; skip it rather than panic the task
+				let Ok(status) = SocketEventStatus::try_from(msg.status) else {
+					log::warn!(
+						target: &self.client.get_chain_name(),
+						"-[{}] ⚠️  Skipping Socket log with unknown status {} (tx: {:?})",
+						sub_display_format(SUB_LOG_TARGET),
+						msg.status,
+						log.transaction_hash,
+					);
+					return Ok(());
+				};
 
 				let asset_index_hash = self.get_asset_index_hash(&msg);
 				let sequence_id = self.get_sequence_id(&msg);

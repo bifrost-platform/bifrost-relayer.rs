@@ -292,7 +292,17 @@ where
 				let decoded_socket = decoded_log.inner.data;
 
 				let msg = decoded_socket.msg.clone();
-				let status = SocketEventStatus::from(msg.status);
+				// the contracts never emit an unknown status; skip it rather than panic the task
+				let Ok(status) = SocketEventStatus::try_from(msg.status) else {
+					log::warn!(
+						target: &self.client.get_chain_name(),
+						"-[{}] ⚠️  Skipping Socket log with unknown status {} (tx: {:?})",
+						sub_display_format(SUB_LOG_TARGET),
+						msg.status,
+						log.transaction_hash,
+					);
+					return Ok(());
+				};
 
 				if self.exceeds_max_socket_message_bytes(&msg, SUB_LOG_TARGET).await? {
 					return Ok(());
@@ -459,7 +469,7 @@ where
 		&self,
 		mut msg: Socket_Message,
 	) -> Result<(Signatures, bool)> {
-		let status = SocketEventStatus::from(msg.status);
+		let status = SocketEventStatus::try_from(msg.status)?;
 		let mut is_external = false;
 		let signatures = match status {
 			SocketEventStatus::Requested | SocketEventStatus::Failed => Signatures::default(),
@@ -490,7 +500,7 @@ where
 		&self,
 		mut msg: Socket_Message,
 	) -> Result<(Signatures, bool)> {
-		let status = SocketEventStatus::from(msg.status);
+		let status = SocketEventStatus::try_from(msg.status)?;
 		let mut is_external = false;
 		let signatures = match status {
 			SocketEventStatus::Requested => {
@@ -793,7 +803,7 @@ where
 		metadata: SocketRelayMetadata,
 		is_inbound: bool,
 	) -> Result<()> {
-		let status = SocketEventStatus::from(socket_msg.status);
+		let status = SocketEventStatus::try_from(socket_msg.status)?;
 
 		let relay_tx_chain_id = if is_inbound {
 			self.get_inbound_relay_tx_chain_id(status, metadata.src_chain_id, metadata.dst_chain_id)
@@ -1061,7 +1071,7 @@ where
 					.await?
 			};
 			return Ok(matches!(
-				SocketEventStatus::from(&request.field[0]),
+				SocketEventStatus::try_from(&request.field[0])?,
 				SocketEventStatus::Committed | SocketEventStatus::Rollbacked
 			));
 		}
@@ -1084,7 +1094,8 @@ where
 		match log.log_decode::<Socket>() {
 			Ok(decoded_log) => {
 				let msg = &decoded_log.inner.data.msg;
-				let status = SocketEventStatus::from(msg.status);
+				// an unknown status goes to the pending queue, where process_confirmed_log skips it
+				let status = SocketEventStatus::try_from(msg.status).ok()?;
 				let dst_chain_id = Into::<u32>::into(msg.ins_code.ChainIndex) as ChainId;
 				let is_inbound = self.is_inbound_sequence(dst_chain_id);
 
@@ -1180,7 +1191,7 @@ where
 		metadata: SocketRelayMetadata,
 	) -> Result<()> {
 		let dst = Into::<u32>::into(msg.ins_code.ChainIndex) as ChainId;
-		let status = SocketEventStatus::from(msg.status);
+		let status = SocketEventStatus::try_from(msg.status)?;
 
 		if let Some(bitcoin_chain_id) = self.client.get_bitcoin_chain_id() {
 			// it should be a BRP outbound request (bifrost to bitcoin)

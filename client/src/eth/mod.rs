@@ -220,7 +220,12 @@ where
 
 	/// Signs the given message.
 	pub async fn sign_message(&self, message: &[u8]) -> Result<Signature> {
-		let signer = self.signers.get_signer(&self.address().await).unwrap();
+		let address = self.address().await;
+		// the default address is zero while no configured signer is a selected relayer
+		let signer = self
+			.signers
+			.get_signer(&address)
+			.ok_or_else(|| eyre!("no signer for address {address} (relayer not selected)"))?;
 		Ok(signer.sign_hash(&keccak256(message)).await?)
 	}
 
