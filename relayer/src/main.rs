@@ -53,11 +53,14 @@ fn main() {
 			let _ = runner.async_run(|config| Ok(cmd.run(config.clone())));
 		},
 		None => {
-			runner
-				.run_relayer_until_exit(|config| async move {
-					service::relay(config).await.map_err(sc_cli::Error::Service)
-				})
-				.unwrap_or_default();
+			// startup or an essential task failed; a signal-driven shutdown returns Ok. Exit
+			// non-zero so supervisors that restart only on failure bring the relayer back.
+			if let Err(error) = runner.run_relayer_until_exit(|config| async move {
+				service::relay(config).await.map_err(sc_cli::Error::Service)
+			}) {
+				log::error!("Relayer stopped: {error}");
+				std::process::exit(1);
+			}
 		},
 	}
 }
