@@ -2,7 +2,7 @@ use br_primitives::{
 	constants::{
 		config::{BOOTSTRAP_BLOCK_OFFSET, NATIVE_BLOCK_TIME},
 		errors::{INVALID_CHAIN_ID, PROVIDER_INTERNAL_ERROR},
-		tx::{DEFAULT_TX_TIMEOUT_MS, NATIVE_TX_TIMEOUT_MS},
+		tx::{DEFAULT_TX_TIMEOUT_MS, MAX_FEE_COEFFICIENT, NATIVE_GAS_PRICE, NATIVE_TX_TIMEOUT_MS},
 	},
 	contracts::{
 		authority::BfcStaking::round_meta_data,
@@ -22,10 +22,7 @@ use alloy::{
 	network::{
 		BlockResponse, Network, NetworkTransactionBuilder, TransactionBuilder, TransactionResponse,
 	},
-	primitives::{
-		Address, ChainId, FixedBytes, U64, keccak256,
-		utils::{Unit, format_units},
-	},
+	primitives::{Address, ChainId, FixedBytes, U64, keccak256, utils::format_units},
 	providers::{
 		EthCall, PendingTransactionBuilder, Provider, RootProvider, SendableTx, WalletProvider,
 		ext::TxPoolApi as _,
@@ -448,7 +445,13 @@ where
 						((tx_request.gas_price().unwrap() as f64) * 1.1).ceil() as u128;
 					let current_gas_price = self.get_gas_price().await?;
 
-					tx_request.set_gas_price(max(new_gas_price, current_gas_price));
+					tx_request.set_gas_price(max(new_gas_price, current_gas_price).min(
+						flush_fee_ceiling(
+							current_gas_price,
+							self.metadata.is_native,
+							self.metadata.max_fee_per_gas,
+						),
+					));
 				},
 				TxType::Eip1559 => {
 					let current_gas_price = self.estimate_eip1559_fees().await?;
@@ -459,14 +462,22 @@ where
 						(tx_request.max_priority_fee_per_gas().unwrap() as f64 * 1.1).ceil()
 							as u128;
 
-					tx_request.set_max_fee_per_gas(max(
-						new_max_fee_per_gas,
-						current_gas_price.max_fee_per_gas,
-					));
-					tx_request.set_max_priority_fee_per_gas(max(
-						new_max_priority_fee_per_gas,
-						current_gas_price.max_priority_fee_per_gas,
-					));
+					let max_fee_per_gas =
+						max(new_max_fee_per_gas, current_gas_price.max_fee_per_gas).min(
+							flush_fee_ceiling(
+								current_gas_price.max_fee_per_gas,
+								self.metadata.is_native,
+								self.metadata.max_fee_per_gas,
+							),
+						);
+					tx_request.set_max_fee_per_gas(max_fee_per_gas);
+					tx_request.set_max_priority_fee_per_gas(
+						max(
+							new_max_priority_fee_per_gas,
+							current_gas_price.max_priority_fee_per_gas,
+						)
+						.min(max_fee_per_gas),
+					);
 				},
 				_ => {
 					eyre::bail!("Unsupported transaction type: {}", tx_request.output_tx_type());
@@ -581,17 +592,20 @@ where
 			request.set_gas_limit(estimated_gas.ceil() as u64);
 		}
 
+		let cap = |fee: u128| self.metadata.max_fee_per_gas.map_or(fee, |cap| fee.min(cap));
 		if self.metadata.is_native {
 			// gas price is fixed to 1000 Gwei on bifrost network
-			request.set_max_fee_per_gas(1000 * Unit::GWEI.wei().to::<u128>());
+			request.set_max_fee_per_gas(NATIVE_GAS_PRICE);
 			request.set_max_priority_fee_per_gas(0);
 		} else if self.metadata.eip1559 {
 			// filled here so the floored estimate below is used instead of `GasFiller`'s own
 			let fees = self.estimate_eip1559_fees().await?;
-			request.set_max_fee_per_gas(fees.max_fee_per_gas);
-			request.set_max_priority_fee_per_gas(fees.max_priority_fee_per_gas);
+			let max_fee_per_gas = cap(fees.max_fee_per_gas);
+			request.set_max_fee_per_gas(max_fee_per_gas);
+			request
+				.set_max_priority_fee_per_gas(fees.max_priority_fee_per_gas.min(max_fee_per_gas));
 		} else {
-			request.set_gas_price(self.get_gas_price().await?);
+			request.set_gas_price(cap(self.get_gas_price().await?));
 		}
 
 		Ok(())
@@ -1037,6 +1051,17 @@ pub fn send_transaction<F, P, N: Network>(
 	});
 }
 
+/// The highest fee per gas a replacement may carry while flushing stalled transactions:
+/// `MAX_FEE_COEFFICIENT` times the current network fee (the fixed fee on Bifrost), and at most
+/// the configured `max_fee_per_gas`. Once the usual +10% bump would exceed it, the node rejects
+/// the replacement as underpriced and the flush stops, instead of raising the fee on every pass
+/// until the balance runs out.
+fn flush_fee_ceiling(current: u128, is_native: bool, configured: Option<u128>) -> u128 {
+	let base = if is_native { NATIVE_GAS_PRICE } else { current };
+	let ceiling = base.saturating_mul(MAX_FEE_COEFFICIENT);
+	configured.map_or(ceiling, |configured| ceiling.min(configured))
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1130,5 +1155,26 @@ mod tests {
 		// zero base fee (BSC): left to alloy's estimate
 		let history = FeeHistory { base_fee_per_gas: vec![0, 0], ..Default::default() };
 		assert_eq!(estimate_from(&history), None);
+	}
+
+	#[test]
+	fn flush_replacements_stop_at_the_fee_ceiling() {
+		let gwei = 1_000_000_000u128;
+		// external chain: twice the current fee, lowered further by the configured maximum
+		assert_eq!(flush_fee_ceiling(10 * gwei, false, None), 20 * gwei);
+		assert_eq!(flush_fee_ceiling(10 * gwei, false, Some(15 * gwei)), 15 * gwei);
+		// Bifrost: twice the fixed fee, whatever the provider estimates
+		assert_eq!(flush_fee_ceiling(gwei, true, None), 2 * NATIVE_GAS_PRICE);
+
+		// the reproduced runaway: 11 gwei bumped by 10% per pass against a 11 gwei market. With
+		// the ceiling the replacement stops rising after a few passes; a capped value below the
+		// node's +10% minimum is then rejected and the flush ends.
+		let (current, mut fee, mut passes) = (11 * gwei, 11 * gwei, 0);
+		while ((fee as f64) * 1.1).ceil() as u128 <= flush_fee_ceiling(current, false, None) {
+			fee = ((fee as f64) * 1.1).ceil() as u128;
+			passes += 1;
+		}
+		assert_eq!(passes, 7);
+		assert!(fee <= 2 * current);
 	}
 }

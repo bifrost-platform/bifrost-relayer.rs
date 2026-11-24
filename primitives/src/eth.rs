@@ -115,6 +115,8 @@ pub struct ProviderMetadata {
 	/// Maximum fee in native currency wei the relayer will pay for a single `Hooks.execute()`.
 	/// Hook execution is skipped if the estimated gas cost exceeds this value.
 	pub max_hook_fee: Option<U256>,
+	/// Maximum fee per gas in native currency wei of any relayer transaction.
+	pub max_fee_per_gas: Option<u128>,
 	/// Hook target contract addresses (`Variants.receiver`) whitelisted for feeless hook
 	/// execution. `Hooks.execute()` is called with a zero fee when the receiver is a member.
 	pub feeless_hook_contracts: AddressHashSet,
@@ -150,6 +152,7 @@ impl ProviderMetadata {
 			},
 			is_relay_target: evm_provider.is_relay_target,
 			max_hook_fee: evm_provider.max_hook_fee.map(U256::from),
+			max_fee_per_gas: evm_provider.max_fee_per_gas,
 			feeless_hook_contracts: evm_provider
 				.feeless_hook_contracts
 				.unwrap_or_default()
