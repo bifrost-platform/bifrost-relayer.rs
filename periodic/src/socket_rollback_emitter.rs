@@ -347,10 +347,11 @@ where
 						},
 						Ok(false) => {},
 						Err(error) => {
-							log::warn!(
-								target: &self.client.get_chain_name(),
-								"-[{}] ⚠️  Skipping rollback check of request {}-{} this pass: {:?}",
-								sub_display_format(SUB_LOG_TARGET),
+							br_primitives::log_and_capture!(
+								warn,
+								&self.client.get_chain_name(),
+								SUB_LOG_TARGET,
+								"⚠️  Skipping rollback check of request {}-{} this pass: {:?}",
 								Into::<u32>::into(req_id.ChainIndex),
 								req_id.sequence,
 								error
@@ -367,10 +368,11 @@ where
 					}
 					// the pending request has not been processed in the waiting period. rollback should be handled.
 					if let Err(error) = self.try_rollback(&rollback_msg.socket_msg).await {
-						log::warn!(
-							target: &self.client.get_chain_name(),
-							"-[{}] ⚠️  Rollback of request {}-{} failed, retrying next pass: {:?}",
-							sub_display_format(SUB_LOG_TARGET),
+						br_primitives::log_and_capture!(
+							error,
+							&self.client.get_chain_name(),
+							SUB_LOG_TARGET,
+							"❗️ Rollback of request {}-{} failed, retrying next pass: {:?}",
 							Into::<u32>::into(req_id.ChainIndex),
 							req_id.sequence,
 							error
