@@ -155,14 +155,18 @@ where
 		// bootstrap scans these blocks, so a reorg replacing any of them must be caught too
 		let tracked = u64::from(self.bootstrap_offset).min(REORG_TRACK_DEPTH as u64 - 1);
 		let (latest_block, blocks) = loop {
-			let latest_block = self.get_block_count().await?;
+			// anchor on the newest block the live loop would already have handled, so bootstrap
+			// scans only blocks at the configured depth and the live loop takes the newer ones
+			// as they confirm, with no gap
+			let latest_block =
+				self.get_block_count().await?.saturating_sub(self.block_confirmations);
 			let tip = self.get_block_hash(latest_block).await?;
 			let blocks = canonical_range(
 				&BTreeMap::new(),
 				latest_block.saturating_sub(tracked),
 				latest_block,
 				tip,
-				1,
+				i32::try_from(self.block_confirmations).unwrap_or(i32::MAX).max(1),
 				|hash| self.header_link(hash),
 			)
 			.await?;
