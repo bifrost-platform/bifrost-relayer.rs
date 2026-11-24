@@ -18,15 +18,11 @@ use br_primitives::{
 
 use alloy::{
 	consensus::{BlockHeader, Transaction, TxEnvelope, TxType, transaction::SignerRecoverable},
-	eips::{
-		BlockNumberOrTag,
-		eip1559::Eip1559Estimation,
-		eip2718::{Decodable2718, Encodable2718},
-	},
+	eips::{BlockNumberOrTag, eip1559::Eip1559Estimation},
 	network::{
 		BlockResponse, Network, NetworkTransactionBuilder, TransactionBuilder, TransactionResponse,
 	},
-	primitives::{Address, ChainId, FixedBytes, U64, keccak256, utils::format_units},
+	primitives::{Address, Bytes, ChainId, FixedBytes, U64, keccak256, utils::format_units},
 	providers::{
 		EthCall, PendingTransactionBuilder, Provider, RootProvider, SendableTx, WalletProvider,
 		ext::TxPoolApi as _,
@@ -44,7 +40,7 @@ use rand::RngExt;
 use sc_service::SpawnTaskHandle;
 use std::{
 	cmp::max,
-	collections::{BTreeMap, HashSet, VecDeque},
+	collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
 	sync::{Arc, Mutex as StdMutex},
 	time::Duration,
 };
@@ -393,13 +389,17 @@ where
 			return Ok(());
 		}
 
+		// every listed nonce is taken, even one whose entry is skipped below: a gap filler must
+		// never replace a real transaction
+		let listed: BTreeSet<u64> = pending.values().map(|tx| tx.nonce()).collect();
+
 		// the provider controls the txpool listing, so an entry is re-signed only if it carries
 		// this relayer's own signature for this chain, and is rebuilt from that signed envelope.
 		let chain_id = self.chain_id();
 		let mut transactions = pending
 			.into_values()
 			.filter_map(|tx| {
-				let Some(envelope) = own_txpool_entry(tx.as_ref(), address, chain_id) else {
+				let Some(envelope) = own_txpool_entry(&tx, address, chain_id) else {
 					log::warn!(
 						target: &self.get_chain_name(),
 						"-[{}] Skipping txpool entry {} (not signed by {} for chain {})",
@@ -433,29 +433,42 @@ where
 				} else {
 					request.set_gas_price(envelope.gas_price().unwrap_or(0));
 				}
-				// the fee it was stalled with, which bounds how far this flush may raise it
-				Some((request, envelope.max_fee_per_gas()))
+				// the fee it was stalled with, which bounds how far this flush may raise it, and
+				// whether it fills a nonce gap
+				Some((request, envelope.max_fee_per_gas(), false))
 			})
 			.collect::<VecDeque<_>>();
-		transactions.make_contiguous().sort_by_key(|(tx, _)| tx.nonce().unwrap());
+		transactions.make_contiguous().sort_by_key(|(tx, _, _)| tx.nonce().unwrap());
 
 		// the txpool snapshot may still contain transactions that are already mined (e.g. served by
 		// a lagging node behind a load balancer). drop them instead of re-sending their calldata.
-		let mut count = self.get_transaction_count(address).await?;
-		transactions.retain(|(tx, _)| tx.nonce().unwrap() >= count);
+		let count = self.get_transaction_count(address).await?;
+		transactions.retain(|(tx, _, _)| tx.nonce().unwrap() >= count);
 		if transactions.is_empty() {
 			return Ok(());
 		}
 
-		// if the nonce of the first transaction is not equal to the current nonce, update the nonce
-		if transactions.front().unwrap().0.nonce().unwrap() != count {
-			for (tx, _) in transactions.iter_mut() {
-				tx.set_nonce(count);
-				count += 1;
-			}
+		// a nonce missing from the txpool (e.g. its transaction was evicted) blocks every later one.
+		// it is filled with an empty transfer to self: shifting the later transactions down instead
+		// would leave their originals pending, to run the same calls again or block new ones.
+		let (template, template_fee, _) = transactions.front().unwrap().clone();
+		for nonce in nonce_gaps(count, &listed) {
+			log::warn!(
+				target: &self.get_chain_name(),
+				"-[{}] Filling nonce gap {} with an empty transfer",
+				sub_display_format(SUB_LOG_TARGET),
+				nonce,
+			);
+			let mut filler = template.clone();
+			filler.set_to(address);
+			filler.set_input(Bytes::new());
+			filler.set_nonce(nonce);
+			filler.set_gas_limit(21_000);
+			transactions.push_back((filler, template_fee, true));
 		}
+		transactions.make_contiguous().sort_by_key(|(tx, _, _)| tx.nonce().unwrap());
 
-		while let Some((mut tx_request, stalled_fee)) = transactions.pop_front() {
+		while let Some((mut tx_request, stalled_fee, fills_gap)) = transactions.pop_front() {
 			// the original (or a previously replaced) transaction may have been mined while we were
 			// waiting on an earlier one. its nonce is consumed, so there is nothing left to replace.
 			let current_nonce = self.get_transaction_count(address).await?;
@@ -473,12 +486,14 @@ where
 			// RBF: at least the node's +10% minimum bump (or the current fee), never past the
 			// ceiling. Once a valid replacement would have to pass it, the transaction is left
 			// pending and the flush ends, instead of raising the fee on every pass.
+			// The first send into a nonce gap replaces nothing and needs no bump; a retry of it does.
+			let fee = if fills_gap { gap_fill_fee } else { replacement_fee };
 			let (is_native, configured) = (self.metadata.is_native, self.metadata.max_fee_per_gas);
 			let replaced = match TxType::try_from(tx_request.output_tx_type().into())? {
 				TxType::Legacy => {
 					let current = self.get_gas_price().await?;
 					let ceiling = flush_fee_ceiling(stalled_fee, current, is_native, configured);
-					match replacement_fee(tx_request.gas_price().unwrap(), current, ceiling) {
+					match fee(tx_request.gas_price().unwrap(), current, ceiling) {
 						Some(gas_price) => {
 							tx_request.set_gas_price(gas_price);
 							true
@@ -494,14 +509,14 @@ where
 						is_native,
 						configured,
 					);
-					let max_fee = replacement_fee(
+					let max_fee = fee(
 						tx_request.max_fee_per_gas().unwrap(),
 						current.max_fee_per_gas,
 						ceiling,
 					);
 					// the tip must be bumped too, and stays within the max fee
 					let tip = max_fee.and_then(|max_fee| {
-						replacement_fee(
+						fee(
 							tx_request.max_priority_fee_per_gas().unwrap(),
 							current.max_priority_fee_per_gas,
 							max_fee,
@@ -573,7 +588,8 @@ where
 							address,
 							err
 						);
-						transactions.push_front((tx_request, stalled_fee));
+						// now in the txpool, so a retry replaces it
+						transactions.push_front((tx_request, stalled_fee, false));
 					}
 				},
 			}
@@ -1098,43 +1114,71 @@ pub fn send_transaction<F, P, N: Network>(
 	});
 }
 
-/// Decodes a txpool entry as an Ethereum envelope and returns it only if `signer` signed it for
+/// Reads a txpool entry as an Ethereum envelope and returns it only if `signer` signed it for
 /// `chain_id`. Entries of unknown types, other signers or other chains (the relayer key is shared
 /// across chains) yield `None`.
-fn own_txpool_entry<E: Encodable2718>(
-	entry: &E,
+fn own_txpool_entry<T: serde::Serialize>(
+	entry: &T,
 	signer: Address,
 	chain_id: ChainId,
 ) -> Option<TxEnvelope> {
-	let envelope = TxEnvelope::decode_2718(&mut entry.encoded_2718().as_slice()).ok()?;
+	// through JSON, not 2718 encoding: alloy panics encoding an entry it could not parse (an
+	// unknown type, or a known type with a missing field), and the provider chooses the entries
+	let tx: alloy::rpc::types::Transaction =
+		serde_json::to_value(entry).and_then(serde_json::from_value).ok()?;
+	let envelope = tx.into_inner();
 	(envelope.chain_id() == Some(chain_id) && envelope.recover_signer().ok()? == signer)
 		.then_some(envelope)
 }
 
 /// The highest fee per gas a replacement may carry while flushing a transaction that stalled
-/// with `stalled`: `MAX_FEE_COEFFICIENT` times that fee, or the current network fee if higher,
-/// so a flush can follow the market but cannot compound +10% bumps without end. On external
-/// chains the configured `max_fee_per_gas` caps it; Bifrost's fee is fixed and ignores it.
+/// with `stalled`: `MAX_FEE_COEFFICIENT` times the current network fee (the fixed
+/// `NATIVE_GAS_PRICE` on Bifrost). Anchored to the network and not to the pooled fee, so
+/// repeated flushes cannot compound their bumps. On external chains one minimum bump over
+/// `stalled` is always allowed (a stall on a low tip while the base fee fell), and the
+/// configured `max_fee_per_gas` caps it.
+/// shortcut: a pooled fee above twice the market can still gain one 10% bump per flush; the
+/// configured `max_fee_per_gas` bounds that.
 fn flush_fee_ceiling(
 	stalled: u128,
 	current: u128,
 	is_native: bool,
 	configured: Option<u128>,
 ) -> u128 {
-	let ceiling = stalled.saturating_mul(MAX_FEE_COEFFICIENT);
 	if is_native {
-		return ceiling;
+		return NATIVE_GAS_PRICE * MAX_FEE_COEFFICIENT;
 	}
-	let ceiling = ceiling.max(current);
+	let ceiling = current.saturating_mul(MAX_FEE_COEFFICIENT).max(min_bump(stalled));
 	configured.map_or(ceiling, |configured| ceiling.min(configured))
 }
 
-/// The fee of a replacement: the node's minimum +10% over `previous`, or `current` if higher,
+/// The node's minimum replacement fee: +10% over `previous`.
+fn min_bump(previous: u128) -> u128 {
+	previous.saturating_add(previous.div_ceil(10))
+}
+
+/// The fee of a replacement: the node's minimum bump over `previous`, or `current` if higher,
 /// at most `ceiling`. `None` once even the minimum bump would pass the ceiling, since the node
 /// would reject a smaller replacement as underpriced.
 fn replacement_fee(previous: u128, current: u128, ceiling: u128) -> Option<u128> {
-	let bumped = previous.saturating_add(previous.div_ceil(10));
+	let bumped = min_bump(previous);
 	(bumped <= ceiling).then(|| max(bumped, current).min(ceiling))
+}
+
+/// The fee of a transaction filling a nonce gap: nothing is replaced, so no bump is needed.
+fn gap_fill_fee(previous: u128, current: u128, ceiling: u128) -> Option<u128> {
+	Some(max(previous, current).min(ceiling))
+}
+
+/// The nonces from `next` up to the highest `pooled` one that the txpool lacks.
+fn nonce_gaps(mut next: u64, pooled: &BTreeSet<u64>) -> Vec<u64> {
+	let mut gaps = Vec::new();
+	for &nonce in pooled {
+		gaps.extend(next..nonce);
+		// a pooled nonce below `next` (already mined) leaves it as is
+		next = next.max(nonce + 1);
+	}
+	gaps
 }
 
 #[cfg(test)]
@@ -1251,65 +1295,108 @@ mod tests {
 		tx.into_signed(signature).into()
 	}
 
+	type TxpoolEntry = <alloy::network::AnyNetwork as Network>::TransactionResponse;
+
+	/// A txpool entry as the relayer's network type decodes it from a provider's JSON, which
+	/// claims `from` as the sender.
+	fn txpool_entry(envelope: TxEnvelope, from: Address) -> TxpoolEntry {
+		use alloy::{
+			consensus::transaction::Recovered,
+			rpc::types::{Transaction as RpcTransaction, TransactionInfo},
+		};
+		let rpc = RpcTransaction::from_transaction(
+			Recovered::new_unchecked(envelope, from),
+			TransactionInfo::default(),
+		);
+		serde_json::from_value(serde_json::to_value(rpc).unwrap()).unwrap()
+	}
+
 	#[test]
 	fn txpool_entries_are_reused_only_when_signed_by_the_relayer_for_this_chain() {
 		use alloy::{primitives::TxKind, signers::local::PrivateKeySigner};
 		let relayer = PrivateKeySigner::random();
 		let other = PrivateKeySigner::random();
 		let dest = TxKind::Call(address!("0x24d0fff5601e50647f791607b1c2b6c1e0360326"));
+		let own = |chain_id, to| txpool_entry(signed_tx(&relayer, chain_id, to), relayer.address());
 
-		let own = signed_tx(&relayer, Some(1), dest);
-		let reused = own_txpool_entry(&own, relayer.address(), 1).unwrap();
+		let reused = own_txpool_entry(&own(Some(1), dest), relayer.address(), 1).unwrap();
 		assert_eq!(reused.to(), dest.to().copied());
 		assert_eq!(reused.input().as_ref(), [0xab, 0xcd]);
 
-		// forged by the provider: another key's signature
-		assert!(
-			own_txpool_entry(&signed_tx(&other, Some(1), dest), relayer.address(), 1).is_none()
-		);
+		// forged by the provider: another key's transaction labelled with the relayer's address
+		let forged = txpool_entry(signed_tx(&other, Some(1), dest), relayer.address());
+		assert_eq!(forged.from(), relayer.address());
+		assert!(own_txpool_entry(&forged, relayer.address(), 1).is_none());
 		// the relayer's own transaction from another chain
-		assert!(
-			own_txpool_entry(&signed_tx(&relayer, Some(2), dest), relayer.address(), 1).is_none()
-		);
+		assert!(own_txpool_entry(&own(Some(2), dest), relayer.address(), 1).is_none());
 		// pre-EIP-155 signature with no chain id
-		assert!(own_txpool_entry(&signed_tx(&relayer, None, dest), relayer.address(), 1).is_none());
+		assert!(own_txpool_entry(&own(None, dest), relayer.address(), 1).is_none());
 		// contract creation passes the signature check; flush_txpool skips it for having no `to`
-		let create =
-			own_txpool_entry(&signed_tx(&relayer, Some(1), TxKind::Create), relayer.address(), 1);
+		let create = own_txpool_entry(&own(Some(1), TxKind::Create), relayer.address(), 1);
 		assert_eq!(create.unwrap().to(), None);
 	}
 
+	/// The flush mostly handles dynamic-fee entries: each node's JSON for one must read back as
+	/// the exact signed envelope, or the flush would skip every entry.
 	#[test]
-	fn txpool_entry_from_field_is_not_trusted() {
+	fn eip1559_txpool_entries_are_read_back_exactly() {
 		use alloy::{
-			consensus::transaction::Recovered,
-			network::AnyNetwork,
+			consensus::{SignableTransaction, TxEip1559},
+			network::TxSignerSync,
 			primitives::TxKind,
-			rpc::types::{Transaction as RpcTransaction, TransactionInfo},
 			signers::local::PrivateKeySigner,
 		};
 		let relayer = PrivateKeySigner::random();
-		let other = PrivateKeySigner::random();
-		let dest = TxKind::Call(address!("0x24d0fff5601e50647f791607b1c2b6c1e0360326"));
-		// the relayer's network type, decoded from the JSON a provider returns
-		let as_response = |envelope: TxEnvelope, claimed_from: Address| {
-			let rpc = RpcTransaction::from_transaction(
-				Recovered::new_unchecked(envelope, claimed_from),
-				TransactionInfo::default(),
-			);
-			serde_json::from_value::<<AnyNetwork as Network>::TransactionResponse>(
-				serde_json::to_value(rpc).unwrap(),
-			)
+		let mut tx = TxEip1559 {
+			chain_id: 3068,
+			nonce: 7,
+			gas_limit: 100_000,
+			max_fee_per_gas: NATIVE_GAS_PRICE,
+			max_priority_fee_per_gas: 1_000_000_000,
+			to: TxKind::Call(address!("0x24d0fff5601e50647f791607b1c2b6c1e0360326")),
+			input: vec![0xab, 0xcd].into(),
+			..Default::default()
+		};
+		let signature = relayer.sign_transaction_sync(&mut tx).unwrap();
+		let envelope: TxEnvelope = tx.into_signed(signature).into();
+		let json = serde_json::to_value(txpool_entry(envelope.clone(), relayer.address())).unwrap();
+
+		// geth: a field alloy does not know; Frontier (Bifrost): its own extras, no yParity
+		let mut geth = json.clone();
+		geth["somethingElse"] = "0x1".into();
+		let mut frontier = json;
+		frontier["creates"] = serde_json::Value::Null;
+		frontier["raw"] = "0x02".into();
+		frontier["publicKey"] = "0x00".into();
+		frontier["standardV"] = frontier["v"].clone();
+		frontier.as_object_mut().unwrap().remove("yParity");
+		for entry in [geth, frontier] {
+			let entry: TxpoolEntry = serde_json::from_value(entry).unwrap();
+			assert_eq!(own_txpool_entry(&entry, relayer.address(), 3068), Some(envelope.clone()));
+		}
+	}
+
+	/// alloy panics 2718-encoding these; they must be skipped instead.
+	#[test]
+	fn unparsable_txpool_entries_are_skipped() {
+		let relayer = address!("0x24d0fff5601e50647f791607b1c2b6c1e0360326");
+		let entry = |ty: &str| -> TxpoolEntry {
+			serde_json::from_value(serde_json::json!({
+				"type": ty,
+				"hash": "0x0000000000000000000000000000000000000000000000000000000000000001",
+				"from": relayer,
+				"nonce": "0x7",
+				"gas": "0x186a0",
+				"input": "0xabcd",
+			}))
 			.unwrap()
 		};
-
-		// a provider labels another key's transaction with the relayer's address
-		let forged = as_response(signed_tx(&other, Some(1), dest), relayer.address());
-		assert_eq!(forged.from(), relayer.address());
-		assert!(own_txpool_entry(forged.as_ref(), relayer.address(), 1).is_none());
-
-		let genuine = as_response(signed_tx(&relayer, Some(1), dest), relayer.address());
-		assert!(own_txpool_entry(genuine.as_ref(), relayer.address(), 1).is_some());
+		// an unknown type (an L2 deposit), and a dynamic-fee one missing its fee and signature
+		for ty in ["0x7e", "0x2"] {
+			let unknown = entry(ty);
+			assert!(matches!(unknown.as_ref(), alloy::network::AnyTxEnvelope::Unknown(_)));
+			assert!(own_txpool_entry(&unknown, relayer, 1).is_none());
+		}
 	}
 
 	#[test]
@@ -1336,14 +1423,42 @@ mod tests {
 		}
 		assert_eq!(passes, 7);
 		assert!(fee <= 2 * stalled);
+		// the next flush starts from that raised pooled fee: the ceiling stays with the market,
+		// so it gains one minimum bump instead of doubling again
+		let (stalled, mut passes) = (fee, 0);
+		while let Some(next) = replacement_fee(fee, 11 * gwei, ceiling(stalled, 11 * gwei)) {
+			fee = next;
+			passes += 1;
+		}
+		assert_eq!(passes, 1);
 
 		// the configured maximum caps external chains, even below a valid bump
 		assert_eq!(flush_fee_ceiling(10 * gwei, 50 * gwei, false, Some(15 * gwei)), 15 * gwei);
 		assert_eq!(replacement_fee(20 * gwei, 10 * gwei, 15 * gwei), None);
-		// Bifrost: twice the fixed fee; the provider estimate and the setting are ignored
-		assert_eq!(
-			flush_fee_ceiling(NATIVE_GAS_PRICE, gwei, true, Some(500 * gwei)),
-			2 * NATIVE_GAS_PRICE
-		);
+		// ...but a transaction filling a nonce gap replaces nothing and is sent at the cap
+		assert_eq!(gap_fill_fee(15 * gwei, 20 * gwei, 15 * gwei), Some(15 * gwei));
+		// Bifrost: twice the fixed fee, whatever the pooled fee; the estimate and setting are
+		// ignored, so a flush after an earlier flush's bumps cannot raise it further
+		for stalled in [NATIVE_GAS_PRICE, 1_948_717_100_000] {
+			assert_eq!(
+				flush_fee_ceiling(stalled, gwei, true, Some(500 * gwei)),
+				2 * NATIVE_GAS_PRICE
+			);
+		}
+		assert_eq!(replacement_fee(1_948_717_100_000, gwei, 2 * NATIVE_GAS_PRICE), None);
+	}
+
+	#[test]
+	fn nonce_gaps_before_and_between_pooled_transactions_are_found() {
+		let gaps = |next, pooled: &[u64]| nonce_gaps(next, &pooled.iter().copied().collect());
+		// contiguous from the account nonce: nothing to fill
+		assert!(gaps(5, &[5, 6, 7]).is_empty());
+		// #5 and #6 evicted: filled, and the pooled ones keep their nonces
+		assert_eq!(gaps(5, &[7, 8]), vec![5, 6]);
+		// a hole in the middle blocks #9 as much as one in front would
+		assert_eq!(gaps(5, &[5, 6, 9]), vec![7, 8]);
+		assert_eq!(gaps(5, &[6, 8]), vec![5, 7]);
+		// already mined entries a lagging node still lists (or an unknown entry read as 0)
+		assert_eq!(gaps(5, &[0, 3, 7]), vec![5, 6]);
 	}
 }

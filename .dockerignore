@@ -9,5 +9,5 @@ rustfmt.toml
 .github
 .gitignore
 # local secrets: keystores and filled-in configs must never enter an image
-keys/
+**/keys/
 **/*.local.yaml

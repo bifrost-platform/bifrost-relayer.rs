@@ -175,7 +175,7 @@ where
 			}
 			log::warn!(
 				target: LOG_TARGET,
-				"-[{}] ⚠️  Provider served an unconfirmed block {} for #{:?}, retrying",
+				"-[{}] ⚠️  Provider served an unconfirmed or unlinked chain at {} for #{:?}, retrying",
 				sub_display_format(SUB_LOG_TARGET),
 				tip,
 				latest_block
@@ -392,7 +392,7 @@ where
 			// retried on the next tick
 			log::warn!(
 				target: LOG_TARGET,
-				"-[{}] ⚠️  Provider served an unconfirmed block {} for #{:?}, skipping",
+				"-[{}] ⚠️  Provider served an unconfirmed or unlinked chain at {} for #{:?}, skipping",
 				sub_display_format(SUB_LOG_TARGET),
 				tip,
 				to_block
@@ -573,7 +573,8 @@ where
 /// the end of the tracked window at most).
 /// Found by walking parent links down from `tip`, the hash at `to`: a hosted RPC can keep
 /// serving a replaced block's hash by height, so only `tip` is looked up that way, and `None` is
-/// returned if it has under `min_confirmations` (a replaced block reports -1).
+/// returned if it has under `min_confirmations` (a replaced block reports -1) or a block other
+/// than genesis comes without its parent.
 async fn canonical_range<E, Fut>(
 	tracked: &BTreeMap<u64, BlockHash>,
 	from: u64,
@@ -599,7 +600,9 @@ where
 		blocks.push((height, hash));
 		match (height.checked_sub(1), parent) {
 			(Some(below), Some(parent)) => (height, hash) = (below, parent),
-			_ => break,
+			// only genesis has no parent: anything else would skip the blocks below unscanned
+			(Some(_), None) => return Ok(None),
+			(None, _) => break,
 		}
 	}
 	blocks.reverse();
@@ -687,6 +690,14 @@ mod tests {
 	#[tokio::test]
 	async fn skips_a_tip_off_the_canonical_chain() {
 		assert_eq!(range(&[(12, 3)], 13, &[1, 2, 3, 4], -1).await, None);
+	}
+
+	/// A header without its parent (only genesis has none) must not end the walk early, which
+	/// would skip the blocks below it.
+	#[tokio::test]
+	async fn retries_when_a_header_lacks_its_parent() {
+		// #12's header comes without a parent, so #11 and #10 are never reached
+		assert_eq!(range(&[], 10, &[3, 4], 4).await, None);
 	}
 
 	#[test]
