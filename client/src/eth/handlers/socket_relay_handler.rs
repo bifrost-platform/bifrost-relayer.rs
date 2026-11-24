@@ -1279,7 +1279,23 @@ where
 		self.wait_for_bootstrap_state(BootstrapState::BootstrapSocketRelay).await?;
 
 		let logs = self.get_bootstrap_events().await?;
+		// The replay window ends at the chain head. Logs not yet `block_confirmations` deep wait
+		// in the live confirmation queue (and get its on-chain re-check), exactly as if they
+		// had been seen live; deeper ones are processed now.
+		let latest_block = self.client.get_block_number().await?;
+		let block_confirmations = self.client.metadata.block_confirmations;
 		for log in logs {
+			let block_number = log.block_number.unwrap_or(latest_block);
+			if latest_block.saturating_sub(block_number) < block_confirmations
+				&& self.should_process_immediately(&log) != Some(true)
+			{
+				self.pending_events.write().await.push(PendingEvent {
+					log,
+					block_number,
+					absent_checks: 0,
+				});
+				continue;
+			}
 			self.process_confirmed_log(&log, true).await?;
 		}
 
