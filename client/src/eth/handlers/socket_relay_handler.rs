@@ -712,8 +712,8 @@ where
 
 	/// Verify that an event still exists on-chain and find its current block.
 	/// Returns Ok(Some(block_number)) if the emitting transaction is mined and still
-	/// carries a log from the socket contract, Ok(None) otherwise (transaction
-	/// missing, still in the mempool, or re-mined without the log).
+	/// carries the same log (topics and data) from the socket contract, Ok(None) otherwise
+	/// (transaction missing, still in the mempool, or re-mined without that log).
 	async fn verify_event_on_chain(&self, event: &PendingEvent) -> Result<Option<u64>> {
 		let log = &event.log;
 		let tx_hash = log.transaction_hash;
@@ -736,7 +736,13 @@ where
 
 					let logs = self.client.get_logs(&filter).await?;
 
-					if logs.iter().any(|l| l.transaction_hash == Some(tx_hash)) {
+					// The content must match too: a re-mine can give the transaction a
+					// different request ID (its sequence is assigned at execution). The stale
+					// copy is then dropped as absent, and EventManager's confirmed-block
+					// backstop delivers the canonical log as a new event.
+					if logs.iter().any(|l| {
+						l.transaction_hash == Some(tx_hash) && l.inner.data == log.inner.data
+					}) {
 						return Ok(Some(current_block));
 					}
 				}
