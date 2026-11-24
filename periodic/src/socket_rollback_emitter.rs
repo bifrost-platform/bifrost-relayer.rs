@@ -334,12 +334,29 @@ where
 			{
 				self.receive(latest_block.header().timestamp());
 
+				// a failing entry (e.g. its chain's RPC is down) is skipped for this pass and kept
+				// for the next one, so it cannot block the entries after it
 				for (key, rollback_msg) in self.rollback_msgs.clone() {
+					let req_id = &rollback_msg.socket_msg.req_id;
 					// ignore if the request has already been processed.
 					// it should be removed from the local storage.
-					if self.is_request_executed(&rollback_msg.socket_msg).await? {
-						handled_keys.push(key);
-						continue;
+					match self.is_request_executed(&rollback_msg.socket_msg).await {
+						Ok(true) => {
+							handled_keys.push(key);
+							continue;
+						},
+						Ok(false) => {},
+						Err(error) => {
+							log::warn!(
+								target: &self.client.get_chain_name(),
+								"-[{}] ⚠️  Skipping rollback check of request {}-{} this pass: {:?}",
+								sub_display_format(SUB_LOG_TARGET),
+								Into::<u32>::into(req_id.ChainIndex),
+								req_id.sequence,
+								error
+							);
+							continue;
+						},
 					}
 					// ignore if the required interval didn't pass.
 					if !self.is_request_timeout(
@@ -349,7 +366,17 @@ where
 						continue;
 					}
 					// the pending request has not been processed in the waiting period. rollback should be handled.
-					self.try_rollback(&rollback_msg.socket_msg).await?;
+					if let Err(error) = self.try_rollback(&rollback_msg.socket_msg).await {
+						log::warn!(
+							target: &self.client.get_chain_name(),
+							"-[{}] ⚠️  Rollback of request {}-{} failed, retrying next pass: {:?}",
+							sub_display_format(SUB_LOG_TARGET),
+							Into::<u32>::into(req_id.ChainIndex),
+							req_id.sequence,
+							error
+						);
+						continue;
+					}
 					handled_keys.push(key);
 				}
 			}
