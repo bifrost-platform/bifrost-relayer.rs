@@ -98,7 +98,8 @@ pub struct EVMProvider {
 	pub max_hook_fee: Option<u128>,
 	/// Maximum fee per gas (in the chain's native currency wei) of any relayer transaction,
 	/// including replacements of stalled ones. Fees above it, whether estimated by the RPC
-	/// provider or raised while flushing, are lowered to it. (default: none)
+	/// provider or raised while flushing, are lowered to it. Ignored on Bifrost, whose fee is
+	/// fixed. (default: none)
 	pub max_fee_per_gas: Option<u128>,
 	/// Addresses of hook target contracts (i.e. `Variants.receiver`) that are whitelisted for
 	/// feeless hook execution. When the hook's receiver matches one of these addresses,

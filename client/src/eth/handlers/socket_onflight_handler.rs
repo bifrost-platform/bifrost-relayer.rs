@@ -33,6 +33,12 @@ use crate::eth::{ClientMap, EthClient, traits::BootstrapHandler};
 
 const SUB_LOG_TARGET: &str = "socket-onflight-handler";
 
+/// Consecutive confirmation checks that find the source transaction without the approved Socket
+/// log (none visible, a different one, or a reverted receipt) before a Standard transfer is
+/// given up. A lagging log index or one inconsistent provider answer clears up within a few
+/// Bifrost blocks; this is about a minute.
+const MAX_UNBACKED_CHECKS: u32 = 20;
+
 /// Message sent from SocketOnflightHandler to SocketRelayHandler.
 #[derive(Clone, Debug)]
 pub struct SocketOnflightMessage {
@@ -68,6 +74,8 @@ struct PendingStandardTransfer {
 	src_block_number: u64,
 	/// The msg_hash (keccak256 of socket message) for processed_transfers tracking.
 	msg_hash: H256,
+	/// Consecutive checks that found the source transaction without the approved log.
+	unbacked_checks: u32,
 }
 
 /// Result of source transaction verification.
@@ -350,6 +358,7 @@ where
 					src_tx_id,
 					src_block_number,
 					msg_hash,
+					unbacked_checks: 0,
 				};
 
 				self.pending_standard_transfers.write().await.push(pending_transfer);
@@ -396,6 +405,9 @@ where
 
 		// Track msg_hashes to remove from processed_transfers (reorged out transfers)
 		let mut hashes_to_unmark: Vec<H256> = Vec::new();
+
+		// Track transfers whose source transaction was found without the approved log
+		let mut transfers_unbacked: Vec<usize> = Vec::new();
 
 		// Check each pending transfer
 		for (idx, transfer) in pending_transfers.iter().enumerate() {
@@ -474,27 +486,41 @@ where
 						// if the Substrate chain still has the entry and it reappears
 						hashes_to_unmark.push(transfer.msg_hash);
 					},
-					Ok(TxVerificationResult::Mismatch) => {
-						// stays in processed_transfers: re-queueing it would only fail again
-						br_primitives::log_and_capture!(
-							warn,
-							&self.bifrost_client.get_chain_name(),
-							SUB_LOG_TARGET,
-							"⚠️ Standard transfer not relayed, source tx reverted or no longer emits the approved message: asset={}, seq={}, src_tx={}",
-							transfer.asset_index_hash,
-							transfer.sequence_id,
-							transfer.src_tx_id,
-						);
-						transfers_to_remove.push(idx);
-					},
-					Ok(TxVerificationResult::LogsNotVisible) => {
-						// keep in pending and check again next tick
-						log::warn!(
-							target: &self.bifrost_client.get_chain_name(),
-							"-[{}] Socket log of source tx {} not visible yet, retrying",
-							sub_display_format(SUB_LOG_TARGET),
-							transfer.src_tx_id,
-						);
+					Ok(
+						verdict @ (TxVerificationResult::Mismatch
+						| TxVerificationResult::LogsNotVisible),
+					) => {
+						let reason = match verdict {
+							TxVerificationResult::Mismatch => {
+								"reverted or emits a different message"
+							},
+							_ => "shows no Socket log",
+						};
+						if transfer.unbacked_checks + 1 < MAX_UNBACKED_CHECKS {
+							// may be a lagging log index or one inconsistent answer: check again
+							log::info!(
+								target: &self.bifrost_client.get_chain_name(),
+								"-[{}] Source tx {} {}, checking again next block",
+								sub_display_format(SUB_LOG_TARGET),
+								transfer.src_tx_id,
+								reason,
+							);
+							transfers_unbacked.push(idx);
+						} else {
+							// stays in processed_transfers: re-queueing it would only fail again
+							br_primitives::log_and_capture!(
+								warn,
+								&self.bifrost_client.get_chain_name(),
+								SUB_LOG_TARGET,
+								"⚠️ Standard transfer not relayed, source tx {} after {} checks: asset={}, seq={}, src_tx={}",
+								reason,
+								MAX_UNBACKED_CHECKS,
+								transfer.asset_index_hash,
+								transfer.sequence_id,
+								transfer.src_tx_id,
+							);
+							transfers_to_remove.push(idx);
+						}
 					},
 					Err(e) => {
 						log::warn!(
@@ -515,6 +541,16 @@ where
 			for (idx, new_block) in transfers_to_update {
 				if idx < pending.len() {
 					pending[idx].src_block_number = new_block;
+					pending[idx].unbacked_checks = 0;
+				}
+			}
+		}
+
+		if !transfers_unbacked.is_empty() {
+			let mut pending = self.pending_standard_transfers.write().await;
+			for idx in transfers_unbacked {
+				if let Some(transfer) = pending.get_mut(idx) {
+					transfer.unbacked_checks += 1;
 				}
 			}
 		}
@@ -786,6 +822,7 @@ where
 				src_tx_id,
 				src_block_number,
 				msg_hash,
+				unbacked_checks: 0,
 			};
 
 			self.pending_standard_transfers.write().await.push(pending_transfer);

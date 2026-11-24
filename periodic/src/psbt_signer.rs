@@ -163,7 +163,7 @@ where
 		}
 		log::warn!(
 			target: &self.client.get_chain_name(),
-			"-[{}] 🔐 Unauthorized to sign PSBT: {}",
+			"-[{}] 🔐 PSBT not signed (no key of this relayer, or an unreadable one; see the keystore log): {}",
 			sub_display_format(SUB_LOG_TARGET),
 			hash_bytes(&psbt.serialize())
 		);

@@ -202,6 +202,8 @@ pub trait KeypairStorageT: Send + Sync {
 	async fn sign_psbt(&self, psbt: &mut Psbt) -> bool {
 		let before_sign = psbt.clone();
 		match self.sign_psbt_inner(psbt).await {
+			// nothing signed: no key of this relayer, or a key could not be read (logged)
+			Ok(keys) if keys.is_empty() => {},
 			Ok(keys) => {
 				log::info!(
 					target: LOG_TARGET,

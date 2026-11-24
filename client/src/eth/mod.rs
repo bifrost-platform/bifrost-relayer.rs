@@ -433,28 +433,29 @@ where
 				} else {
 					request.set_gas_price(envelope.gas_price().unwrap_or(0));
 				}
-				Some(request)
+				// the fee it was stalled with, which bounds how far this flush may raise it
+				Some((request, envelope.max_fee_per_gas()))
 			})
 			.collect::<VecDeque<_>>();
-		transactions.make_contiguous().sort_by_key(|a| a.nonce().unwrap());
+		transactions.make_contiguous().sort_by_key(|(tx, _)| tx.nonce().unwrap());
 
 		// the txpool snapshot may still contain transactions that are already mined (e.g. served by
 		// a lagging node behind a load balancer). drop them instead of re-sending their calldata.
 		let mut count = self.get_transaction_count(address).await?;
-		transactions.retain(|tx| tx.nonce().unwrap() >= count);
+		transactions.retain(|(tx, _)| tx.nonce().unwrap() >= count);
 		if transactions.is_empty() {
 			return Ok(());
 		}
 
 		// if the nonce of the first transaction is not equal to the current nonce, update the nonce
-		if transactions.front().unwrap().nonce().unwrap() != count {
-			for tx in transactions.iter_mut() {
+		if transactions.front().unwrap().0.nonce().unwrap() != count {
+			for (tx, _) in transactions.iter_mut() {
 				tx.set_nonce(count);
 				count += 1;
 			}
 		}
 
-		while let Some(mut tx_request) = transactions.pop_front() {
+		while let Some((mut tx_request, stalled_fee)) = transactions.pop_front() {
 			// the original (or a previously replaced) transaction may have been mined while we were
 			// waiting on an earlier one. its nonce is consumed, so there is nothing left to replace.
 			let current_nonce = self.get_transaction_count(address).await?;
@@ -469,50 +470,65 @@ where
 				continue;
 			}
 
-			// RBF
-			match TxType::try_from(tx_request.output_tx_type().into())? {
+			// RBF: at least the node's +10% minimum bump (or the current fee), never past the
+			// ceiling. Once a valid replacement would have to pass it, the transaction is left
+			// pending and the flush ends, instead of raising the fee on every pass.
+			let (is_native, configured) = (self.metadata.is_native, self.metadata.max_fee_per_gas);
+			let replaced = match TxType::try_from(tx_request.output_tx_type().into())? {
 				TxType::Legacy => {
-					let new_gas_price =
-						((tx_request.gas_price().unwrap() as f64) * 1.1).ceil() as u128;
-					let current_gas_price = self.get_gas_price().await?;
-
-					tx_request.set_gas_price(max(new_gas_price, current_gas_price).min(
-						flush_fee_ceiling(
-							current_gas_price,
-							self.metadata.is_native,
-							self.metadata.max_fee_per_gas,
-						),
-					));
+					let current = self.get_gas_price().await?;
+					let ceiling = flush_fee_ceiling(stalled_fee, current, is_native, configured);
+					match replacement_fee(tx_request.gas_price().unwrap(), current, ceiling) {
+						Some(gas_price) => {
+							tx_request.set_gas_price(gas_price);
+							true
+						},
+						None => false,
+					}
 				},
 				TxType::Eip1559 => {
-					let current_gas_price = self.estimate_eip1559_fees().await?;
-
-					let new_max_fee_per_gas =
-						(tx_request.max_fee_per_gas().unwrap() as f64 * 1.1).ceil() as u128;
-					let new_max_priority_fee_per_gas =
-						(tx_request.max_priority_fee_per_gas().unwrap() as f64 * 1.1).ceil()
-							as u128;
-
-					let max_fee_per_gas =
-						max(new_max_fee_per_gas, current_gas_price.max_fee_per_gas).min(
-							flush_fee_ceiling(
-								current_gas_price.max_fee_per_gas,
-								self.metadata.is_native,
-								self.metadata.max_fee_per_gas,
-							),
-						);
-					tx_request.set_max_fee_per_gas(max_fee_per_gas);
-					tx_request.set_max_priority_fee_per_gas(
-						max(
-							new_max_priority_fee_per_gas,
-							current_gas_price.max_priority_fee_per_gas,
-						)
-						.min(max_fee_per_gas),
+					let current = self.estimate_eip1559_fees().await?;
+					let ceiling = flush_fee_ceiling(
+						stalled_fee,
+						current.max_fee_per_gas,
+						is_native,
+						configured,
 					);
+					let max_fee = replacement_fee(
+						tx_request.max_fee_per_gas().unwrap(),
+						current.max_fee_per_gas,
+						ceiling,
+					);
+					// the tip must be bumped too, and stays within the max fee
+					let tip = max_fee.and_then(|max_fee| {
+						replacement_fee(
+							tx_request.max_priority_fee_per_gas().unwrap(),
+							current.max_priority_fee_per_gas,
+							max_fee,
+						)
+					});
+					match (max_fee, tip) {
+						(Some(max_fee), Some(tip)) => {
+							tx_request.set_max_fee_per_gas(max_fee);
+							tx_request.set_max_priority_fee_per_gas(tip);
+							true
+						},
+						_ => false,
+					}
 				},
 				_ => {
 					eyre::bail!("Unsupported transaction type: {}", tx_request.output_tx_type());
 				},
+			};
+			if !replaced {
+				br_primitives::log_and_capture!(
+					warn,
+					&self.get_chain_name(),
+					SUB_LOG_TARGET,
+					"⚠️ Stopping the flush at nonce {}: replacing it would pass the fee ceiling, leaving it pending",
+					tx_request.nonce().unwrap(),
+				);
+				break;
 			}
 
 			let pending = match self.send_transaction(tx_request.clone()).await {
@@ -557,7 +573,7 @@ where
 							address,
 							err
 						);
-						transactions.push_front(tx_request);
+						transactions.push_front((tx_request, stalled_fee));
 					}
 				},
 			}
@@ -1095,15 +1111,30 @@ fn own_txpool_entry<E: Encodable2718>(
 		.then_some(envelope)
 }
 
-/// The highest fee per gas a replacement may carry while flushing stalled transactions:
-/// `MAX_FEE_COEFFICIENT` times the current network fee (the fixed fee on Bifrost), and at most
-/// the configured `max_fee_per_gas`. Once the usual +10% bump would exceed it, the node rejects
-/// the replacement as underpriced and the flush stops, instead of raising the fee on every pass
-/// until the balance runs out.
-fn flush_fee_ceiling(current: u128, is_native: bool, configured: Option<u128>) -> u128 {
-	let base = if is_native { NATIVE_GAS_PRICE } else { current };
-	let ceiling = base.saturating_mul(MAX_FEE_COEFFICIENT);
+/// The highest fee per gas a replacement may carry while flushing a transaction that stalled
+/// with `stalled`: `MAX_FEE_COEFFICIENT` times that fee, or the current network fee if higher,
+/// so a flush can follow the market but cannot compound +10% bumps without end. On external
+/// chains the configured `max_fee_per_gas` caps it; Bifrost's fee is fixed and ignores it.
+fn flush_fee_ceiling(
+	stalled: u128,
+	current: u128,
+	is_native: bool,
+	configured: Option<u128>,
+) -> u128 {
+	let ceiling = stalled.saturating_mul(MAX_FEE_COEFFICIENT);
+	if is_native {
+		return ceiling;
+	}
+	let ceiling = ceiling.max(current);
 	configured.map_or(ceiling, |configured| ceiling.min(configured))
+}
+
+/// The fee of a replacement: the node's minimum +10% over `previous`, or `current` if higher,
+/// at most `ceiling`. `None` once even the minimum bump would pass the ceiling, since the node
+/// would reject a smaller replacement as underpriced.
+fn replacement_fee(previous: u128, current: u128, ceiling: u128) -> Option<u128> {
+	let bumped = previous.saturating_add(previous.div_ceil(10));
+	(bumped <= ceiling).then(|| max(bumped, current).min(ceiling))
 }
 
 #[cfg(test)]
@@ -1282,23 +1313,37 @@ mod tests {
 	}
 
 	#[test]
-	fn flush_replacements_stop_at_the_fee_ceiling() {
+	fn flush_replacements_follow_the_market_but_stop_compounding() {
 		let gwei = 1_000_000_000u128;
-		// external chain: twice the current fee, lowered further by the configured maximum
-		assert_eq!(flush_fee_ceiling(10 * gwei, false, None), 20 * gwei);
-		assert_eq!(flush_fee_ceiling(10 * gwei, false, Some(15 * gwei)), 15 * gwei);
-		// Bifrost: twice the fixed fee, whatever the provider estimates
-		assert_eq!(flush_fee_ceiling(gwei, true, None), 2 * NATIVE_GAS_PRICE);
+		let ceiling = |stalled, current| flush_fee_ceiling(stalled, current, false, None);
 
-		// the reproduced runaway: 11 gwei bumped by 10% per pass against a 11 gwei market. With
-		// the ceiling the replacement stops rising after a few passes; a capped value below the
-		// node's +10% minimum is then rejected and the flush ends.
-		let (current, mut fee, mut passes) = (11 * gwei, 11 * gwei, 0);
-		while ((fee as f64) * 1.1).ceil() as u128 <= flush_fee_ceiling(current, false, None) {
-			fee = ((fee as f64) * 1.1).ceil() as u128;
+		// stalled on a tiny tip, then the base fee halved (the Sepolia case): the replacement
+		// must still be allowed above the original fee
+		assert_eq!(
+			replacement_fee(60 * gwei, 20 * gwei, ceiling(60 * gwei, 20 * gwei)),
+			Some(66 * gwei)
+		);
+		// the market rose past twice the stalled fee: follow it
+		assert_eq!(
+			replacement_fee(10 * gwei, 50 * gwei, ceiling(10 * gwei, 50 * gwei)),
+			Some(50 * gwei)
+		);
+		// an endpoint that never mines: 10% bumps stop after doubling the stalled fee
+		let (stalled, mut fee, mut passes) = (11 * gwei, 11 * gwei, 0);
+		while let Some(next) = replacement_fee(fee, stalled, ceiling(stalled, stalled)) {
+			fee = next;
 			passes += 1;
 		}
 		assert_eq!(passes, 7);
-		assert!(fee <= 2 * current);
+		assert!(fee <= 2 * stalled);
+
+		// the configured maximum caps external chains, even below a valid bump
+		assert_eq!(flush_fee_ceiling(10 * gwei, 50 * gwei, false, Some(15 * gwei)), 15 * gwei);
+		assert_eq!(replacement_fee(20 * gwei, 10 * gwei, 15 * gwei), None);
+		// Bifrost: twice the fixed fee; the provider estimate and the setting are ignored
+		assert_eq!(
+			flush_fee_ceiling(NATIVE_GAS_PRICE, gwei, true, Some(500 * gwei)),
+			2 * NATIVE_GAS_PRICE
+		);
 	}
 }
