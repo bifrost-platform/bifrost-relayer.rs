@@ -100,9 +100,23 @@ where
 		))
 	}
 
-	/// Try to broadcast the transaction
-	async fn broadcast_transaction(&self, psbt: Psbt) {
-		let tx = psbt.clone().extract_tx().expect("fee rate too high");
+	/// Try to broadcast the transaction. Returns `false` if no transaction could be extracted
+	/// from the PSBT, in which case it must not be confirmed as executed.
+	async fn broadcast_transaction(&self, psbt: Psbt) -> bool {
+		// fails on a fee rate above rust-bitcoin's limit or a missing input UTXO
+		let tx = match psbt.clone().extract_tx() {
+			Ok(tx) => tx,
+			Err(error) => {
+				br_primitives::log_and_capture!(
+					error,
+					&self.bfc_client.get_chain_name(),
+					SUB_LOG_TARGET,
+					"❗️ BRP-Outbound: Cannot extract the transaction from a finalized PSBT: {}",
+					error
+				);
+				return false;
+			},
+		};
 
 		// First test if the transaction would be accepted
 		match self.btc_client.test_mempool_accept(&[&tx]).await {
@@ -151,6 +165,7 @@ where
 				);
 			},
 		}
+		true
 	}
 }
 
@@ -190,8 +205,9 @@ where
 								sub_display_format(SUB_LOG_TARGET),
 								txid,
 							);
-						} else {
-							self.broadcast_transaction(psbt).await;
+						} else if !self.broadcast_transaction(psbt).await {
+							// never broadcast, so it must not be confirmed as executed
+							continue;
 						}
 
 						let (call, metadata) = self.build_payload(txid).await?;

@@ -224,7 +224,7 @@ where
 					format!("{} ({})", SUB_LOG_TARGET, self.bfc_client.get_chain_name()),
 					Arc::new(SocketRelayMetadata::new(
 						false,
-						SocketEventStatus::from(msg.status),
+						SocketEventStatus::try_from(msg.status)?,
 						msg.req_id.sequence,
 						Into::<u32>::into(msg.req_id.ChainIndex) as ChainId,
 						Into::<u32>::into(msg.ins_code.ChainIndex) as ChainId,

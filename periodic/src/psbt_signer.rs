@@ -104,9 +104,10 @@ where
 				// Ensure that the unsigned transaction is for the system vault.
 				let system_vault =
 					self.get_system_vault(self.get_current_round().await? + 1).await?;
+				// an output without an address (e.g. OP_RETURN) is not the system vault either
 				if !unsigned_psbt.unsigned_tx.output.iter().all(|x| {
-					BtcAddress::from_script(x.script_pubkey.as_script(), self.btc_network).unwrap()
-						== system_vault
+					BtcAddress::from_script(x.script_pubkey.as_script(), self.btc_network)
+						.is_ok_and(|address| address == system_vault)
 				}) {
 					br_primitives::log_and_capture!(
 						warn,
@@ -239,10 +240,21 @@ where
 				);
 
 				for unsigned_psbt in unsigned_psbts {
+					let mut unsigned_psbt = match Psbt::deserialize(&unsigned_psbt) {
+						Ok(psbt) => psbt,
+						Err(error) => {
+							log::warn!(
+								target: &self.client.get_chain_name(),
+								"-[{}] ⚠️  Skipping undecodable PSBT: {}",
+								sub_display_format(SUB_LOG_TARGET),
+								error
+							);
+							continue;
+						},
+					};
 					// Build the unsigned transaction.
-					if let Some((call, metadata)) = self
-						.build_unsigned_tx(&mut Psbt::deserialize(&unsigned_psbt).unwrap())
-						.await?
+					if let Some((call, metadata)) =
+						self.build_unsigned_tx(&mut unsigned_psbt).await?
 					{
 						// Send the unsigned transaction.
 						self.request_send_transaction(
