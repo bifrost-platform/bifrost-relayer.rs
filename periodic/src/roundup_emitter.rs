@@ -281,7 +281,7 @@ where
 			if next_poll_round > self.current_round {
 				// If RoundUp reached to latest round, escape loop
 				break;
-			} else if next_poll_round <= self.current_round {
+			} else {
 				let relay_as = self.relay_as(next_poll_round - U256::from(1)).await;
 
 				// If RoundUp not reached to latest round, process round_control_poll
