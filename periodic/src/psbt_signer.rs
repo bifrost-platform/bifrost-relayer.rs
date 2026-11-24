@@ -19,7 +19,7 @@ use br_primitives::{
 };
 use cron::Schedule;
 use eyre::Result;
-use miniscript::bitcoin::{Address as BtcAddress, Network, Psbt};
+use miniscript::bitcoin::{Address as BtcAddress, EcdsaSighashType, Network, Psbt};
 use std::{str::FromStr, sync::Arc};
 use subxt::utils::eth::AccountId20;
 use tokio::sync::RwLock;
@@ -121,6 +121,19 @@ where
 				}
 			},
 		};
+
+		// A PSBT input can ask for another sighash type, e.g. NONE|ANYONECANPAY, whose signature
+		// stays valid with any outputs. The chain builds vault PSBTs for SIGHASH_ALL only.
+		if !commits_to_whole_transaction(unsigned_psbt) {
+			br_primitives::log_and_capture!(
+				warn,
+				&self.client.get_chain_name(),
+				SUB_LOG_TARGET,
+				"❕ Refusing to sign a PSBT with a sighash type other than ALL: {}",
+				unsigned_psbt.unsigned_tx.compute_txid()
+			);
+			return Ok(None);
+		}
 
 		let mut psbt = unsigned_psbt.clone();
 		if self.keypair_storage.sign_psbt(&mut psbt).await {
@@ -266,6 +279,51 @@ where
 					}
 				}
 			}
+		}
+	}
+}
+
+/// Whether every input signs the whole transaction: no sighash type (the default, ALL) or
+/// SIGHASH_ALL.
+fn commits_to_whole_transaction(psbt: &Psbt) -> bool {
+	psbt.inputs.iter().all(|input| {
+		input
+			.sighash_type
+			.is_none_or(|ty| ty.ecdsa_hash_ty() == Ok(EcdsaSighashType::All))
+	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use miniscript::bitcoin::{
+		Transaction, TxIn, absolute::LockTime, psbt::PsbtSighashType, transaction::Version,
+	};
+
+	fn psbt(sighash_types: &[Option<EcdsaSighashType>]) -> Psbt {
+		let tx = Transaction {
+			version: Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![TxIn::default(); sighash_types.len()],
+			output: vec![],
+		};
+		let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
+		for (input, ty) in psbt.inputs.iter_mut().zip(sighash_types) {
+			input.sighash_type = ty.map(PsbtSighashType::from);
+		}
+		psbt
+	}
+
+	#[test]
+	fn only_sighash_all_is_signed() {
+		assert!(commits_to_whole_transaction(&psbt(&[None, Some(EcdsaSighashType::All)])));
+		for other in [
+			EcdsaSighashType::None,
+			EcdsaSighashType::Single,
+			EcdsaSighashType::AllPlusAnyoneCanPay,
+			EcdsaSighashType::NonePlusAnyoneCanPay,
+		] {
+			assert!(!commits_to_whole_transaction(&psbt(&[None, Some(other)])), "{other:?}");
 		}
 	}
 }
