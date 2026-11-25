@@ -379,7 +379,23 @@ where
 						);
 						continue;
 					}
-					handled_keys.push(key);
+					// kept until the request is seen executed: the send is fire-and-forget, so a
+					// rollback transaction that failed or was dropped is sent again next interval
+					let now = latest_block.header().timestamp();
+					if let Some(entry) = self.rollback_msgs.get_mut(&key)
+						&& !entry.rearm(now)
+					{
+						br_primitives::log_and_capture!(
+							warn,
+							&self.client.get_chain_name(),
+							SUB_LOG_TARGET,
+							"⚠️  Giving up rollback of request {}-{} after {} attempts",
+							Into::<u32>::into(req_id.ChainIndex),
+							req_id.sequence,
+							entry.attempts
+						);
+						handled_keys.push(key);
+					}
 				}
 			}
 			for key in handled_keys {

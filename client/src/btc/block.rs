@@ -71,6 +71,8 @@ where
 	bootstrap_offset: u32,
 	/// The API endpoint for fetching Bitcoin block height.
 	block_height_api: &'static str,
+	/// The HTTP client for `block_height_api`.
+	http_client: reqwest::Client,
 	/// Rotates away from a provider whose head is behind or stuck.
 	head_monitor: HeadMonitor,
 }
@@ -127,6 +129,7 @@ where
 			bootstrap_shared_data,
 			bootstrap_offset,
 			block_height_api,
+			http_client: super::mempool_space_client(),
 			head_monitor: HeadMonitor::new(
 				Duration::from_millis(PROVIDER_STALE_BTC_HEAD_TIMEOUT_MS),
 				BTC_HEAD_LAG_TOLERANCE,
@@ -237,7 +240,7 @@ where
 	/// Fetch the block height from the offchain API.
 	async fn fetch_block_height(&self) -> u64 {
 		loop {
-			match reqwest::get(self.block_height_api).await {
+			match self.http_client.get(self.block_height_api).send().await {
 				Ok(response) => match response.json::<u64>().await {
 					Ok(block_height) => {
 						break block_height;
