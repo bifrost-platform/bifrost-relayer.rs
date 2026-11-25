@@ -61,6 +61,12 @@ const SUB_LOG_TARGET: &str = "event-manager";
 /// provider is considered behind. Absorbs load-balanced backends that are a few blocks apart.
 const MIN_HEAD_LAG_TOLERANCE: u64 = 5;
 
+/// How far a head may be ahead of the scan cursor, beyond one log batch, before it is checked,
+/// and how far below the head that check looks. Fixed rather than derived from the operator's
+/// confirmations: the looked-up block is always unscanned, and a backend lagging fewer blocks
+/// always passes. See `head_needs_check`.
+const MAX_UNVERIFIED_HEAD_ADVANCE: u64 = 100;
+
 /// The essential task that listens and handle new events.
 pub struct EventManager<F, P, N: Network>
 where
@@ -161,6 +167,32 @@ where
 
 		while (stream.next().await).is_some() {
 			let latest_block = self.client.get_block_number().await?;
+			// a head far beyond the scan cursor is taken only once the blocks near it are seen to
+			// exist. A bogus one (a faulty endpoint) would have the live scan below ask, without
+			// yielding, for blocks that do not exist, and move its cursor past them on empty
+			// answers. The lookup stays MAX_UNVERIFIED_HEAD_ADVANCE below the head, which the
+			// condition keeps beyond the cursor: load-balanced backends lag by some blocks.
+			if head_needs_check(
+				latest_block,
+				self.waiting_block,
+				self.client.metadata.get_logs_batch_size,
+			) && self
+				.client
+				.get_block(latest_block.saturating_sub(MAX_UNVERIFIED_HEAD_ADVANCE).into())
+				.hashes()
+				.await?
+				.is_none()
+			{
+				let reason = format!("head #{latest_block} is beyond the blocks it can serve");
+				log::warn!(
+					target: &self.client.get_chain_name(),
+					"-[{}] ⚠️  Skipping this tick: {}",
+					sub_display_format(SUB_LOG_TARGET),
+					reason,
+				);
+				self.client.failover().rotate(&reason, Duration::ZERO);
+				continue;
+			}
 			self.head_monitor.check(
 				self.client.failover(),
 				latest_block,
@@ -174,7 +206,9 @@ where
 				}
 			}
 			while self.is_confirmed_batch_ready(latest_block) {
-				self.process_confirmed_block().await?;
+				if !self.process_confirmed_block().await? {
+					break;
+				}
 			}
 		}
 
@@ -252,9 +286,27 @@ where
 	/// the same channel — downstream handlers cannot tell a backfilled log apart from one seen
 	/// live, and re-sending an already-processed log is a harmless no-op there (poll-filter /
 	/// on-flight checks are idempotent against on-chain state).
-	async fn process_confirmed_block(&mut self) -> Result<()> {
+	async fn process_confirmed_block(&mut self) -> Result<bool> {
 		let from = self.confirmed_waiting_block;
 		let to = from.saturating_add(self.client.metadata.get_logs_batch_size.saturating_sub(1u64));
+
+		// This scan is what recovers whatever the live scan missed, so it moves past `to` only
+		// once `to` is seen to exist. After a failover switch the logs may come from an endpoint
+		// behind the head this tick planned on, which can answer an empty array for blocks it
+		// does not have yet. Returns `false` (asked again next tick) otherwise.
+		// shortcut: the block lookup and get_logs are separate requests, so a switch between
+		// exactly those two can still slip through; closing that needs per-endpoint requests.
+		if self.client.get_block(to.into()).hashes().await?.is_none() {
+			log::warn!(
+				target: &self.client.get_chain_name(),
+				"-[{}] ⚠️  Block #{:?} not served yet, confirmed scan of #({:?} … {:?}) waits for the next tick",
+				sub_display_format(SUB_LOG_TARGET),
+				to,
+				from,
+				to,
+			);
+			return Ok(false);
+		}
 
 		let filter = self.build_log_filter(from, to);
 		let target_logs = self.client.get_logs(&filter).await?;
@@ -278,7 +330,7 @@ where
 
 		self.confirmed_waiting_block = to.saturating_add(1u64);
 
-		Ok(())
+		Ok(true)
 	}
 
 	/// Increment the waiting block.
@@ -461,6 +513,12 @@ fn missed_logs(
 		.collect()
 }
 
+/// Whether `head` leads the scan cursor `waiting` by more than ordinary ticks do. The live scan
+/// only moves once a whole batch is out, so the head routinely leads it by up to `batch` blocks.
+fn head_needs_check(head: u64, waiting: u64, batch: u64) -> bool {
+	head > waiting.saturating_add(batch).saturating_add(MAX_UNVERIFIED_HEAD_ADVANCE)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -513,5 +571,16 @@ mod tests {
 		let missed = missed_logs(&counts, vec![log(5, 1, "0x05"), log(6, 2, "0x07")], 5);
 		assert_eq!(missed.len(), 1);
 		assert_eq!(missed[0].block_number, Some(6));
+	}
+
+	#[test]
+	fn only_an_unusual_head_lead_is_checked() {
+		// batch 150: between batches the head leads the cursor by up to 149
+		assert!(!head_needs_check(1_149, 1_000, 150));
+		assert!(!head_needs_check(1_250, 1_000, 150));
+		assert!(head_needs_check(1_251, 1_000, 150));
+		// catching up after downtime, or a bogus far-future head
+		assert!(head_needs_check(5_000, 1_000, 150));
+		assert!(head_needs_check(u64::MAX, 1_000, 1));
 	}
 }

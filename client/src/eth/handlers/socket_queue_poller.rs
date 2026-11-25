@@ -569,7 +569,22 @@ where
 		}
 		self.wait_for_all_chains_bootstrapped().await?;
 
-		while let Some(Ok(msg)) = self.event_stream.next().await {
+		while let Some(item) = self.event_stream.next().await {
+			let msg = match item {
+				Ok(msg) => msg,
+				// overwritten messages cannot be replayed: report the loss and go on
+				Err(lagged) => {
+					br_primitives::log_and_capture!(
+						warn,
+						&self.client.get_chain_name(),
+						SUB_LOG_TARGET,
+						self.client.address().await,
+						"⚠️  Socket event stream {:?}, those events are not polled",
+						lagged
+					);
+					continue;
+				},
+			};
 			log::info!(
 				target: &self.client.get_chain_name(),
 				"-[{}] 📦 Imported #{:?} with target logs({:?})",
@@ -579,8 +594,23 @@ where
 			);
 
 			for log in &msg.event_logs {
-				if self.is_target_contract(log) && self.is_target_event(log.topic0()) {
-					self.process_confirmed_log(log, false).await?;
+				if !self.is_target_contract(log) || !self.is_target_event(log.topic0()) {
+					continue;
+				}
+				// retried, then skipped alone: an error used to end run() and drop the rest of
+				// the batch, which a restarted run() (past bootstrap) never fetches again
+				if let Err(error) =
+					crate::retry_default(|| self.process_confirmed_log(log, false)).await
+				{
+					br_primitives::log_and_capture!(
+						error,
+						&self.client.get_chain_name(),
+						SUB_LOG_TARGET,
+						self.client.address().await,
+						"❗️ Skipping Socket log (tx: {:?}) after retries: {:?}",
+						log.transaction_hash,
+						error
+					);
 				}
 			}
 		}

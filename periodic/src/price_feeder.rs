@@ -279,6 +279,9 @@ where
 			self.dedicated_source = Some(fetcher);
 		}
 
+		// run() re-enters here after an error: start from an empty list instead of adding another
+		// full set of fetchers each time. Building a fetcher never fails, so it is never left empty.
+		self.market_sources.clear();
 		let market_sources = vec![
 			PriceSource::Binance,
 			PriceSource::Bithumb,

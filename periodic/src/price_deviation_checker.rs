@@ -132,7 +132,9 @@ where
 			.build()
 			.expect("Failed to build HTTP client");
 
-		// Initialize market sources
+		// Initialize market sources. run() re-enters here after an error: start from an empty list
+		// instead of adding another full set of fetchers each time.
+		self.market_sources.clear();
 		let sources = vec![
 			PriceSource::Binance,
 			PriceSource::Bithumb,

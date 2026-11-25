@@ -876,6 +876,18 @@ where
 					let bit_set = (mask >> U256::from(socket_msg.status)) & U256::from(1u64)
 						== U256::from(1u64);
 					if bit_set {
+						// voted already, possibly before a restart: still arm this relayer's
+						// rollback timer, which lives only in memory and is otherwise armed only
+						// when the vote is sent. Without it, this relayer would never vote to roll
+						// back a request whose execution fails. An armed request is not re-armed.
+						if self.is_executable(metadata.is_inbound, metadata.status) {
+							self.send_rollbackable_request(
+								relay_tx_chain_id,
+								metadata.clone(),
+								socket_msg.clone(),
+							)
+							.await;
+						}
 						log::debug!(
 							target: &self.client.get_chain_name(),
 							"-[{}] skipping {} — pollFilter bit {} already set for relayer {}",
@@ -1301,7 +1313,23 @@ where
 				}
 				continue;
 			}
-			self.process_confirmed_log(&log, true).await?;
+			// one failing log must not stop the replay: it is retried, then skipped and logged,
+			// as the live path does. Aborting would restart bootstrap on the same log until it
+			// left the window (e.g. a round outside the relay-manager cache reverts every
+			// time), with every other chain's handlers waiting for this chain meanwhile.
+			if let Err(error) =
+				crate::retry_default(|| self.process_confirmed_log(&log, true)).await
+			{
+				br_primitives::log_and_capture!(
+					error,
+					&self.client.get_chain_name(),
+					SUB_LOG_TARGET,
+					self.client.address().await,
+					"❗️ Skipping bootstrap Socket log (tx: {:?}) after retries: {:?}",
+					log.transaction_hash,
+					error
+				);
+			}
 		}
 
 		self.set_bootstrap_state(BootstrapState::NormalStart).await;

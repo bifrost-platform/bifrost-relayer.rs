@@ -43,6 +43,8 @@ where
 	event_stream: BroadcastStream<EventMessage>,
 	/// The API endpoint for fetching Bitcoin fee rate.
 	fee_rate_api: Option<&'static str>,
+	/// The HTTP client for `fee_rate_api`.
+	http_client: reqwest::Client,
 	/// Whether to enable debug mode.
 	debug_mode: bool,
 }
@@ -67,6 +69,7 @@ where
 			xt_request_sender,
 			event_stream: BroadcastStream::new(event_receiver),
 			fee_rate_api,
+			http_client: crate::btc::mempool_space_client(),
 			debug_mode,
 		}
 	}
@@ -79,7 +82,8 @@ where
 	async fn fetch_fee_rate(&self) -> (u64, u64) {
 		loop {
 			if let Some(fee_rate_api) = self.fee_rate_api {
-				match reqwest::get(fee_rate_api).await {
+				// timed out like any failure, so a silent source still reaches the node fallback
+				match self.http_client.get(fee_rate_api).send().await {
 					Ok(response) => match response.json::<FeeRateResponse>().await {
 						Ok(fee_rate) => {
 							let lt_fee_rate = fee_rate.economy_fee;

@@ -63,7 +63,12 @@ where
 	}
 
 	async fn run(&mut self) -> Result<()> {
-		self.current_round = self.get_latest_round().await?;
+		// on the first start only. A re-entry after an error keeps the last round it handled, so
+		// a round change that failed midway (no poll sent, no new signer) is retried below
+		// instead of being taken as handled.
+		if !self.bootstrapped {
+			self.current_round = self.get_latest_round().await?;
+		}
 
 		// bootstrap at most once per process: after this worker moved the chains from Phase1 to
 		// Phase2, a restarted bootstrap would wait for Phase1 forever
