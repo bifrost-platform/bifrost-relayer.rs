@@ -7,6 +7,9 @@ use crate::{
 	eth::BootstrapState,
 };
 
+/// Socket logs and the head block number they were fetched at.
+pub type LogsAtHead = (u64, Vec<Log>);
+
 #[derive(Clone)]
 pub struct BootstrapSharedData {
 	/// The barrier used to lock the system until the roundup bootstrap process is done.
@@ -17,7 +20,7 @@ pub struct BootstrapSharedData {
 	pub bootstrap_config: Option<BootstrapConfig>,
 	/// Cached Socket bootstrap logs per chain with the head they were fetched at, populated by
 	/// SocketQueuePoller and consumed by SocketRelayHandler to avoid duplicate eth_getLogs calls.
-	pub bootstrap_socket_logs: Arc<RwLock<BTreeMap<ChainId, (u64, Vec<Log>)>>>,
+	pub bootstrap_socket_logs: Arc<RwLock<BTreeMap<ChainId, LogsAtHead>>>,
 	/// Cached RoundUp bootstrap logs (Bifrost chain only), populated by RoundupEmitter
 	/// and consumed by RoundupRelayHandler to avoid a duplicate eth_getLogs call.
 	pub bootstrap_roundup_logs: Arc<RwLock<Option<Vec<Log>>>>,
@@ -91,7 +94,7 @@ impl BootstrapSharedData {
 
 	/// Take the cached bootstrap logs for a chain and the head they were fetched at, removing
 	/// them from the cache. Returns `None` if no cache entry exists for the chain.
-	pub async fn take_bootstrap_socket_logs(&self, chain_id: ChainId) -> Option<(u64, Vec<Log>)> {
+	pub async fn take_bootstrap_socket_logs(&self, chain_id: ChainId) -> Option<LogsAtHead> {
 		self.bootstrap_socket_logs.write().await.remove(&chain_id)
 	}
 
