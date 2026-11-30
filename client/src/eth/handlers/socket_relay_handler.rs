@@ -19,7 +19,7 @@ use tokio::sync::{broadcast::Receiver, mpsc::UnboundedSender};
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 
 use br_primitives::{
-	bootstrap::BootstrapSharedData,
+	bootstrap::{BootstrapSharedData, LogsAtHead},
 	constants::{
 		cli::DEFAULT_BOOTSTRAP_ROUND_OFFSET, config::BOOTSTRAP_BLOCK_CHUNK_SIZE,
 		errors::INVALID_CHAIN_ID, tx::SOCKET_RELAY_RETRY_INTERVAL_MS,
@@ -1352,7 +1352,7 @@ where
 	P: Provider<N>,
 {
 	/// The bootstrap Socket logs and the chain head they were fetched at.
-	async fn bootstrap_events_with_head(&self) -> Result<(u64, Vec<Log>)> {
+	async fn bootstrap_events_with_head(&self) -> Result<LogsAtHead> {
 		let chain_id = self.client.chain_id();
 
 		// Reuse logs cached by SocketQueuePoller (which runs first in

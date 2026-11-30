@@ -267,6 +267,7 @@ mod tests {
 	/// `cargo test -p br-periodic --lib live_exchange -- --ignored --nocapture`.
 	#[tokio::test]
 	#[ignore = "calls the real exchange APIs"]
+	#[allow(clippy::type_complexity)]
 	async fn live_exchange_tickers_parse_filter_and_aggregate() {
 		use alloy::primitives::utils::format_ether;
 		use br_primitives::contracts::socket::get_asset_oids;
