@@ -19,7 +19,7 @@ use br_primitives::{
 };
 use cron::Schedule;
 use eyre::Result;
-use miniscript::bitcoin::{Address as BtcAddress, Network, Psbt};
+use miniscript::bitcoin::{Address as BtcAddress, EcdsaSighashType, Network, Psbt};
 use std::{str::FromStr, sync::Arc};
 use subxt::utils::eth::AccountId20;
 use tokio::sync::RwLock;
@@ -104,9 +104,10 @@ where
 				// Ensure that the unsigned transaction is for the system vault.
 				let system_vault =
 					self.get_system_vault(self.get_current_round().await? + 1).await?;
+				// an output without an address (e.g. OP_RETURN) is not the system vault either
 				if !unsigned_psbt.unsigned_tx.output.iter().all(|x| {
-					BtcAddress::from_script(x.script_pubkey.as_script(), self.btc_network).unwrap()
-						== system_vault
+					BtcAddress::from_script(x.script_pubkey.as_script(), self.btc_network)
+						.is_ok_and(|address| address == system_vault)
 				}) {
 					br_primitives::log_and_capture!(
 						warn,
@@ -120,6 +121,19 @@ where
 				}
 			},
 		};
+
+		// A PSBT input can ask for another sighash type, e.g. NONE|ANYONECANPAY, whose signature
+		// stays valid with any outputs. The chain builds vault PSBTs for SIGHASH_ALL only.
+		if !commits_to_whole_transaction(unsigned_psbt) {
+			br_primitives::log_and_capture!(
+				warn,
+				&self.client.get_chain_name(),
+				SUB_LOG_TARGET,
+				"❕ Refusing to sign a PSBT with a sighash type other than ALL: {}",
+				unsigned_psbt.unsigned_tx.compute_txid()
+			);
+			return Ok(None);
+		}
 
 		let mut psbt = unsigned_psbt.clone();
 		if self.keypair_storage.sign_psbt(&mut psbt).await {
@@ -149,7 +163,7 @@ where
 		}
 		log::warn!(
 			target: &self.client.get_chain_name(),
-			"-[{}] 🔐 Unauthorized to sign PSBT: {}",
+			"-[{}] 🔐 PSBT not signed (no key of this relayer, or an unreadable one; see the keystore log): {}",
 			sub_display_format(SUB_LOG_TARGET),
 			hash_bytes(&psbt.serialize())
 		);
@@ -239,10 +253,21 @@ where
 				);
 
 				for unsigned_psbt in unsigned_psbts {
+					let mut unsigned_psbt = match Psbt::deserialize(&unsigned_psbt) {
+						Ok(psbt) => psbt,
+						Err(error) => {
+							log::warn!(
+								target: &self.client.get_chain_name(),
+								"-[{}] ⚠️  Skipping undecodable PSBT: {}",
+								sub_display_format(SUB_LOG_TARGET),
+								error
+							);
+							continue;
+						},
+					};
 					// Build the unsigned transaction.
-					if let Some((call, metadata)) = self
-						.build_unsigned_tx(&mut Psbt::deserialize(&unsigned_psbt).unwrap())
-						.await?
+					if let Some((call, metadata)) =
+						self.build_unsigned_tx(&mut unsigned_psbt).await?
 					{
 						// Send the unsigned transaction.
 						self.request_send_transaction(
@@ -254,6 +279,51 @@ where
 					}
 				}
 			}
+		}
+	}
+}
+
+/// Whether every input signs the whole transaction: no sighash type (the default, ALL) or
+/// SIGHASH_ALL.
+fn commits_to_whole_transaction(psbt: &Psbt) -> bool {
+	psbt.inputs.iter().all(|input| {
+		input
+			.sighash_type
+			.is_none_or(|ty| ty.ecdsa_hash_ty() == Ok(EcdsaSighashType::All))
+	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use miniscript::bitcoin::{
+		Transaction, TxIn, absolute::LockTime, psbt::PsbtSighashType, transaction::Version,
+	};
+
+	fn psbt(sighash_types: &[Option<EcdsaSighashType>]) -> Psbt {
+		let tx = Transaction {
+			version: Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![TxIn::default(); sighash_types.len()],
+			output: vec![],
+		};
+		let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
+		for (input, ty) in psbt.inputs.iter_mut().zip(sighash_types) {
+			input.sighash_type = ty.map(PsbtSighashType::from);
+		}
+		psbt
+	}
+
+	#[test]
+	fn only_sighash_all_is_signed() {
+		assert!(commits_to_whole_transaction(&psbt(&[None, Some(EcdsaSighashType::All)])));
+		for other in [
+			EcdsaSighashType::None,
+			EcdsaSighashType::Single,
+			EcdsaSighashType::AllPlusAnyoneCanPay,
+			EcdsaSighashType::NonePlusAnyoneCanPay,
+		] {
+			assert!(!commits_to_whole_transaction(&psbt(&[None, Some(other)])), "{other:?}");
 		}
 	}
 }

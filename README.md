@@ -103,7 +103,7 @@ cd bifrost-relayer.rs
 And now build the project to generate the executable binary file. (The first build will take some time to end)
 
 ```sh
-cargo build --release
+cargo build --release --locked
 ```
 
 You can now run your relayer after if you have finished configuration setup. The configuration YAML files exists in

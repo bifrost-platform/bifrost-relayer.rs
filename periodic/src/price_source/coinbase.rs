@@ -1,13 +1,12 @@
 use std::collections::BTreeMap;
 
-use alloy::primitives::utils::parse_ether;
 use eyre::Result;
 use reqwest::{Client, Url};
 use serde::Deserialize;
 
 use br_primitives::periodic::PriceResponse;
 
-use crate::traits::PriceFetcher;
+use crate::{price_source::parse_unsigned_ether, traits::PriceFetcher};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct CoinbaseResponse {
@@ -30,7 +29,10 @@ impl PriceFetcher for CoinbasePriceFetcher {
 		let url = self.base_url.join(&format!("products/{}-USD/ticker", symbol))?;
 		let res = self._send_request(url).await?;
 
-		Ok(PriceResponse { price: parse_ether(&res.price)?, volume: parse_ether(&res.volume)? })
+		Ok(PriceResponse {
+			price: parse_unsigned_ether(&res.price)?,
+			volume: parse_unsigned_ether(&res.volume)?,
+		})
 	}
 
 	async fn get_tickers(&self) -> Result<BTreeMap<String, PriceResponse>> {
@@ -46,7 +48,9 @@ impl PriceFetcher for CoinbasePriceFetcher {
 				Ok(res) => res,
 				Err(_) => continue,
 			};
-			if let (Ok(price), Ok(volume)) = (parse_ether(&res.price), parse_ether(&res.volume)) {
+			if let (Ok(price), Ok(volume)) =
+				(parse_unsigned_ether(&res.price), parse_unsigned_ether(&res.volume))
+			{
 				if symbol == "BTC" {
 					ret.insert(symbol.clone(), PriceResponse { price, volume });
 					ret.insert("CBBTC".into(), PriceResponse { price, volume });

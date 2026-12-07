@@ -63,7 +63,8 @@ evm_providers:
     id: 97
     provider: "<YOUR_BSC_TESTNET_RPC_ENDPOINT>"
     call_interval: 3000
-    block_confirmations: 5
+    block_confirmations: 34
+    get_logs_batch_size: 6
     is_relay_target: false
     eip1559: true
     socket_address: "0x8039c3AD8ED55509fD3f6Daa78867923fDe6E61c"
@@ -79,7 +80,8 @@ evm_providers:
     id: 84532
     provider: "<YOUR_BASE_SEPOLIA_RPC_ENDPOINT>"
     call_interval: 2000
-    block_confirmations: 7
+    block_confirmations: 70
+    get_logs_batch_size: 10
     is_relay_target: false
     eip1559: true
     socket_address: "0x24d0fff5601E50647f791607B1c2b6C1e0360326"

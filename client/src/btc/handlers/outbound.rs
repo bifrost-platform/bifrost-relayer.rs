@@ -178,11 +178,42 @@ where
 {
 	async fn run(&mut self) -> Result<()> {
 		self.wait_for_all_chains_bootstrapped().await?;
-		while let Some(Ok(msg)) = self.event_stream.next().await {
-			if !self.bfc_client.is_selected_relayer().await?
-				|| !self.is_target_event(msg.event_type)
-			{
+		while let Some(item) = self.event_stream.next().await {
+			let msg = match item {
+				Ok(msg) => msg,
+				// overwritten messages cannot be replayed: report the loss and go on
+				Err(lagged) => {
+					br_primitives::log_and_capture!(
+						warn,
+						&self.bfc_client.get_chain_name(),
+						SUB_LOG_TARGET,
+						self.bfc_client.address().await,
+						"⚠️  Bitcoin event stream {:?}, those outbound transactions are not handled",
+						lagged
+					);
+					continue;
+				},
+			};
+			if !self.is_target_event(msg.event_type) {
 				continue;
+			}
+			// one failing call is retried, then skips only what it concerns: an error used to end
+			// run() and drop the rest of the block's events, which are never sent again
+			match crate::retry_default(|| self.bfc_client.is_selected_relayer()).await {
+				Ok(true) => {},
+				Ok(false) => continue,
+				Err(error) => {
+					br_primitives::log_and_capture!(
+						error,
+						&self.bfc_client.get_chain_name(),
+						SUB_LOG_TARGET,
+						self.bfc_client.address().await,
+						"❗️ Skipping Bitcoin block #{} outbound events, selection check failed: {:?}",
+						msg.block_number,
+						error
+					);
+					continue;
+				},
 			}
 
 			log::info!(
@@ -195,8 +226,21 @@ where
 
 			let mut seen_txids = HashSet::new();
 			for event in msg.events {
-				if seen_txids.insert(event.txid) {
-					self.process_event(&event).await?;
+				if !seen_txids.insert(event.txid) {
+					continue;
+				}
+				// not retried as a whole: process_event retries each read itself, so a relay it has
+				// already sent is never sent again
+				if let Err(error) = self.process_event(&event).await {
+					br_primitives::log_and_capture!(
+						error,
+						&self.bfc_client.get_chain_name(),
+						SUB_LOG_TARGET,
+						self.bfc_client.address().await,
+						"❗️ Skipping Bitcoin outbound transaction {} after retries: {:?}",
+						event.txid,
+						error
+					);
 				}
 			}
 		}
@@ -211,12 +255,14 @@ where
 			Txid::from_slice(&slice)?
 		};
 
-		let socket_queue = self.check_socket_queue(txid).await?;
+		let socket_queue = crate::retry_default(|| self.check_socket_queue(txid)).await?;
 		for mut msg in socket_queue {
 			msg.status = SocketEventStatus::Executed.into();
 
-			if let Some(built_transaction) =
-				self.build_transaction(msg.clone(), false, Default::default()).await?
+			if let Some(built_transaction) = crate::retry_default(|| {
+				self.build_transaction(msg.clone(), false, Default::default())
+			})
+			.await?
 			{
 				send_transaction(
 					self.bfc_client.clone(),
@@ -224,7 +270,7 @@ where
 					format!("{} ({})", SUB_LOG_TARGET, self.bfc_client.get_chain_name()),
 					Arc::new(SocketRelayMetadata::new(
 						false,
-						SocketEventStatus::from(msg.status),
+						SocketEventStatus::try_from(msg.status)?,
 						msg.req_id.sequence,
 						Into::<u32>::into(msg.req_id.ChainIndex) as ChainId,
 						Into::<u32>::into(msg.ins_code.ChainIndex) as ChainId,
@@ -237,8 +283,9 @@ where
 			}
 		}
 
-		if self.bfc_client.blaze_activation().await? {
-			self.broadcast_poll(txid).await?;
+		// broadcast_poll's only side effect, queueing the poll, is its last step and cannot fail
+		if crate::retry_default(|| self.bfc_client.blaze_activation()).await? {
+			crate::retry_default(|| self.broadcast_poll(txid)).await?;
 		}
 
 		Ok(())

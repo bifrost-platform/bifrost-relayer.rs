@@ -52,25 +52,27 @@ pub struct RollbackRequest {
 	pub is_approved: bool,
 }
 
-impl From<rollback_requestReturn> for RollbackRequest {
-	fn from(value: rollback_requestReturn) -> Self {
-		let mut votes = BTreeMap::default();
-		for idx in 0..value._6.len() {
-			votes.insert(value._6[idx], value._7[idx]);
+impl TryFrom<rollback_requestReturn> for RollbackRequest {
+	type Error = eyre::Report;
+
+	fn try_from(value: rollback_requestReturn) -> Result<Self> {
+		if value._6.len() != value._7.len() {
+			eyre::bail!("rollback request voters and votes differ in length");
 		}
+		let votes = value._6.into_iter().zip(value._7).collect();
 		let mut txid = value._2;
 		txid.reverse();
 
-		Self {
+		Ok(Self {
 			unsigned_psbt: value._0,
 			who: value._1,
 			txid: Txid::from_raw_hash(*Hash::from_bytes_ref(&txid)),
-			vout: usize::from_str(&value._3.to_string()).unwrap(),
-			to: Address::from_str(&value._4).unwrap().assume_checked(),
-			amount: Amount::from_sat(u64::from_str(&value._5.to_string()).unwrap()),
+			vout: usize::from_str(&value._3.to_string())?,
+			to: Address::from_str(&value._4)?.assume_checked(),
+			amount: Amount::from_sat(u64::from_str(&value._5.to_string())?),
 			votes,
 			is_approved: value._8,
-		}
+		})
 	}
 }
 
@@ -147,12 +149,10 @@ where
 				for raw_psbt in pending_rollback_psbts {
 					let psbt = Psbt::deserialize(&raw_psbt)?;
 					let txid = B256::from_str(&psbt.unsigned_tx.compute_txid().to_string())?;
-					let request = self.get_rollback_request(txid).await?;
-
 					// the request must exist
-					if request.who.is_zero() {
+					let Some(request) = self.get_rollback_request(txid).await? else {
 						continue;
-					}
+					};
 					// the request has already been approved
 					if request.is_approved {
 						continue;
@@ -162,7 +162,7 @@ where
 
 					match self.btc_client.get_raw_transaction_info(&request.txid, None).await {
 						Ok(tx) => {
-							if self.is_rollback_valid(tx, &request) {
+							if is_rollback_valid(&tx, &request) {
 								is_approved = true;
 							}
 						},
@@ -218,34 +218,6 @@ where
 		}
 	}
 
-	/// Verifies whether the pending request information matches with on-chain data.
-	fn is_rollback_valid(&self, tx: GetRawTransactionResult, request: &RollbackRequest) -> bool {
-		// confirmations must be satisfied (we consider at least 6 blocks of confirmation)
-		if let Some(confirmations) = tx.confirmations {
-			if confirmations < 6 {
-				return false;
-			}
-		}
-		// output[index] must exist
-		if tx.vout.len() < request.vout {
-			return false;
-		}
-		let output = tx.vout[request.vout].clone();
-		if let Some(to) = output.script_pub_key.address {
-			// output.to must match
-			if to != request.to.clone().into_unchecked() {
-				return false;
-			}
-			// output.amount must match
-			if output.value != request.amount {
-				return false;
-			}
-			return true;
-		}
-
-		false
-	}
-
 	/// Build the payload for the unsigned transaction. (`submit_rollback_poll()`)
 	async fn build_payload(
 		&self,
@@ -291,13 +263,139 @@ where
 		Ok(self.socket_queue().rollback_psbts().call().await?)
 	}
 
-	/// Get the rollback information.
-	async fn get_rollback_request(&self, txid: B256) -> Result<RollbackRequest> {
-		Ok(self.socket_queue().rollback_request(txid).call().await?.into())
+	/// Get the rollback information. `None` if the request does not exist (anymore), or holds
+	/// values this relayer cannot read, which only a faulty chain state or RPC answer produces.
+	async fn get_rollback_request(&self, txid: B256) -> Result<Option<RollbackRequest>> {
+		let request = self.socket_queue().rollback_request(txid).call().await?;
+		// the precompile answers a missing request with a default one (zero `who`, empty `to`)
+		if request._1.is_zero() {
+			return Ok(None);
+		}
+		match RollbackRequest::try_from(request) {
+			Ok(request) => Ok(Some(request)),
+			Err(error) => {
+				log::warn!(
+					target: &self.bfc_client.get_chain_name(),
+					"-[{}] ⚠️  Skipping unreadable rollback request {}: {}",
+					sub_display_format(SUB_LOG_TARGET),
+					txid,
+					error
+				);
+				Ok(None)
+			},
+		}
 	}
 
 	/// Get the `BtcSocketQueue` precompile contract instance.
 	fn socket_queue(&self) -> &SocketQueueInstance<F, P, N> {
 		self.bfc_client.protocol_contracts.socket_queue.as_ref().unwrap()
+	}
+}
+
+/// Verifies whether the pending request information matches with on-chain data.
+fn is_rollback_valid(tx: &GetRawTransactionResult, request: &RollbackRequest) -> bool {
+	// at least 6 confirmations. bitcoind omits the field for a mempool-only transaction
+	if tx.confirmations.unwrap_or(0) < 6 {
+		return false;
+	}
+	// output[index] must exist
+	let Some(output) = tx.vout.get(request.vout) else {
+		return false;
+	};
+	// output.to and output.amount must match
+	output.script_pub_key.address.as_ref() == Some(request.to.as_unchecked())
+		&& output.value == request.amount
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use alloy::primitives::U256;
+	use bitcoincore_rpc::{
+		bitcoin::{Wtxid, address::NetworkUnchecked, hashes::Hash as _},
+		bitcoincore_rpc_json::{
+			GetRawTransactionResultVout, GetRawTransactionResultVoutScriptPubKey,
+		},
+	};
+
+	const TO: &str = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
+
+	fn tx(confirmations: Option<u32>, outputs: u32) -> GetRawTransactionResult {
+		let to: Address<NetworkUnchecked> = TO.parse().unwrap();
+		GetRawTransactionResult {
+			in_active_chain: None,
+			hex: vec![],
+			txid: Txid::all_zeros(),
+			hash: Wtxid::all_zeros(),
+			size: 0,
+			vsize: 0,
+			version: 2,
+			locktime: 0,
+			vin: vec![],
+			vout: (0..outputs)
+				.map(|n| GetRawTransactionResultVout {
+					value: Amount::from_sat(10_000),
+					n,
+					script_pub_key: GetRawTransactionResultVoutScriptPubKey {
+						asm: String::new(),
+						desc: None,
+						hex: vec![],
+						req_sigs: None,
+						type_: None,
+						addresses: vec![],
+						address: Some(to.clone()),
+					},
+				})
+				.collect(),
+			blockhash: None,
+			confirmations,
+			time: None,
+			blocktime: None,
+		}
+	}
+
+	fn request(vout: usize) -> RollbackRequest {
+		RollbackRequest {
+			unsigned_psbt: Bytes::new(),
+			who: EvmAddress::repeat_byte(1),
+			txid: Txid::all_zeros(),
+			vout,
+			to: Address::from_str(TO).unwrap().assume_checked(),
+			amount: Amount::from_sat(10_000),
+			votes: BTreeMap::new(),
+			is_approved: false,
+		}
+	}
+
+	#[test]
+	fn rollback_needs_six_confirmations_and_an_existing_output() {
+		assert!(is_rollback_valid(&tx(Some(6), 2), &request(1)));
+		// vout == number of outputs used to index out of bounds and panic the task
+		assert!(!is_rollback_valid(&tx(Some(6), 2), &request(2)));
+		// bitcoind omits `confirmations` for a mempool-only transaction
+		assert!(!is_rollback_valid(&tx(None, 2), &request(1)));
+		assert!(!is_rollback_valid(&tx(Some(5), 2), &request(1)));
+	}
+
+	fn raw_request(to: &str, voters: usize, votes: usize) -> rollback_requestReturn {
+		rollback_requestReturn {
+			_0: Bytes::new(),
+			_1: EvmAddress::repeat_byte(1),
+			_2: B256::ZERO,
+			_3: U256::from(1),
+			_4: to.into(),
+			_5: U256::from(10_000),
+			_6: vec![EvmAddress::repeat_byte(2); voters],
+			_7: vec![true; votes],
+			_8: false,
+		}
+	}
+
+	#[test]
+	fn unreadable_rollback_requests_are_errors_not_panics() {
+		assert!(RollbackRequest::try_from(raw_request(TO, 1, 1)).is_ok());
+		// the precompile's answer for a request that no longer exists has an empty `to`
+		assert!(RollbackRequest::try_from(raw_request("", 0, 0)).is_err());
+		assert!(RollbackRequest::try_from(raw_request(TO, 2, 1)).is_err());
 	}
 }

@@ -61,7 +61,7 @@ where
 	}
 
 	async fn run(&mut self) -> Result<()> {
-		self.initialize().await;
+		self.initialize().await?;
 
 		loop {
 			if self.is_relay_executive().await? {
@@ -69,7 +69,7 @@ where
 					continue;
 				}
 
-				let n = self.get_presubmittable_amount().await;
+				let n = self.get_presubmittable_amount().await?;
 				if n > 0 {
 					log::info!(
 						target: &self.bfc_client.get_chain_name(),
@@ -78,7 +78,7 @@ where
 						n,
 					);
 
-					let keys = self.create_pub_keys(n).await;
+					let keys = self.create_pub_keys(n).await?;
 					let (call, metadata) = self.build_unsigned_tx(keys).await?;
 					self.request_send_transaction(call, metadata).await;
 				}
@@ -110,8 +110,9 @@ where
 		}
 	}
 
-	async fn initialize(&mut self) {
-		self.sub_client = Some(initialize_sub_client(self.bfc_client.get_url()).await);
+	async fn initialize(&mut self) -> Result<()> {
+		self.sub_client = Some(initialize_sub_client(self.bfc_client.get_url()).await?);
+		Ok(())
 	}
 
 	async fn build_unsigned_tx(
@@ -144,7 +145,7 @@ where
 			})
 			.collect::<Vec<[u8; 33]>>();
 
-		let pool_round = self.get_current_round().await;
+		let pool_round = self.get_current_round().await?;
 		let msg = VaultKeyPreSubmission {
 			authority_id: AccountId20(self.bfc_client.address().await.0.0),
 			pub_keys: converted_pub_keys.iter().map(|x| Public(*x)).collect(),
@@ -201,13 +202,13 @@ where
 	}
 
 	/// Create public key * amount
-	async fn create_pub_keys(&mut self, amount: usize) -> Vec<PublicKey> {
+	async fn create_pub_keys(&mut self, amount: usize) -> Result<Vec<PublicKey>> {
 		let mut res = Vec::new();
 		for _ in 0..amount {
-			let key = self.keypair_storage.create_new_keypair().await;
+			let key = self.keypair_storage.create_new_keypair().await?;
 			res.push(key);
 		}
-		res
+		Ok(res)
 	}
 
 	/// Verify whether the current relayer is an executive.
@@ -228,39 +229,39 @@ where
 		}
 	}
 
-	async fn get_presubmittable_amount(&self) -> usize {
+	async fn get_presubmittable_amount(&self) -> Result<usize> {
 		loop {
 			let at = self.get_latest_block().await;
 			let storage = at.storage();
-			let max_presubmission = storage
+			let max_presubmission = match storage
 				.try_fetch(
 					bifrost_runtime::storage().btc_registration_pool().max_pre_submission(),
 					(),
 				)
 				.await
-				.unwrap()
-				.unwrap()
-				.decode()
-				.unwrap() as usize;
+			{
+				Ok(Some(max)) => max.decode()? as usize,
+				Ok(None) => return Err(eyre::eyre!("MaxPreSubmission is not set")),
+				Err(_) => {
+					tokio::time::sleep(Duration::from_millis(DEFAULT_CALL_RETRY_INTERVAL_MS)).await;
+					continue;
+				},
+			};
 			match storage
 				.try_fetch(
 					bifrost_runtime::storage().btc_registration_pool().pre_submitted_pub_keys(),
 					(
-						self.get_current_round().await,
+						self.get_current_round().await?,
 						AccountId20(self.bfc_client.address().await.0.0),
 					),
 				)
 				.await
 			{
 				Ok(Some(submitted)) => {
-					let submitted = submitted.decode().unwrap();
-					return if submitted.len() > max_presubmission {
-						0
-					} else {
-						max_presubmission - submitted.len()
-					};
+					let submitted = submitted.decode()?;
+					return Ok(max_presubmission.saturating_sub(submitted.len()));
 				},
-				Ok(None) => return max_presubmission,
+				Ok(None) => return Ok(max_presubmission),
 				Err(_) => {
 					tokio::time::sleep(Duration::from_millis(DEFAULT_CALL_RETRY_INTERVAL_MS)).await;
 				},
@@ -269,7 +270,7 @@ where
 	}
 
 	/// Get the current round number.
-	async fn get_current_round(&self) -> u32 {
+	async fn get_current_round(&self) -> Result<u32> {
 		loop {
 			let at = self.get_latest_block().await;
 			let storage = at.storage();
@@ -277,10 +278,8 @@ where
 				.try_fetch(bifrost_runtime::storage().btc_registration_pool().current_round(), ())
 				.await
 			{
-				Ok(Some(round)) => return round.decode().unwrap(),
-				Ok(None) => {
-					unreachable!("The current round number should always be available.")
-				},
+				Ok(Some(round)) => return Ok(round.decode()?),
+				Ok(None) => return Err(eyre::eyre!("CurrentRound is not set")),
 				Err(_) => {
 					tokio::time::sleep(Duration::from_millis(DEFAULT_CALL_RETRY_INTERVAL_MS)).await;
 				},
