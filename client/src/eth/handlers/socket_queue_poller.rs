@@ -207,6 +207,12 @@ where
 
 	/// Process a confirmed Socket event log.
 	async fn process_confirmed_log(&self, log: &Log, _is_bootstrap: bool) -> Result<()> {
+		// every action below is a signed vote; an unselected relayer (zero default address) has
+		// no signer to vote with
+		if self.client.address().await.is_zero() {
+			return Ok(());
+		}
+
 		match log.log_decode::<Socket>() {
 			Ok(decoded_log) => {
 				let msg = decoded_log.inner.data.msg.clone();
@@ -215,7 +221,17 @@ where
 					return Ok(());
 				}
 
-				let status = SocketEventStatus::from(msg.status);
+				// the contracts never emit an unknown status; skip it rather than panic the task
+				let Ok(status) = SocketEventStatus::try_from(msg.status) else {
+					log::warn!(
+						target: &self.client.get_chain_name(),
+						"-[{}] ⚠️  Skipping Socket log with unknown status {} (tx: {:?})",
+						sub_display_format(SUB_LOG_TARGET),
+						msg.status,
+						log.transaction_hash,
+					);
+					return Ok(());
+				};
 
 				let asset_index_hash = self.get_asset_index_hash(&msg);
 				let sequence_id = self.get_sequence_id(&msg);
@@ -553,7 +569,22 @@ where
 		}
 		self.wait_for_all_chains_bootstrapped().await?;
 
-		while let Some(Ok(msg)) = self.event_stream.next().await {
+		while let Some(item) = self.event_stream.next().await {
+			let msg = match item {
+				Ok(msg) => msg,
+				// overwritten messages cannot be replayed: report the loss and go on
+				Err(lagged) => {
+					br_primitives::log_and_capture!(
+						warn,
+						&self.client.get_chain_name(),
+						SUB_LOG_TARGET,
+						self.client.address().await,
+						"⚠️  Socket event stream {:?}, those events are not polled",
+						lagged
+					);
+					continue;
+				},
+			};
 			log::info!(
 				target: &self.client.get_chain_name(),
 				"-[{}] 📦 Imported #{:?} with target logs({:?})",
@@ -563,8 +594,23 @@ where
 			);
 
 			for log in &msg.event_logs {
-				if self.is_target_contract(log) && self.is_target_event(log.topic0()) {
-					self.process_confirmed_log(log, false).await?;
+				if !self.is_target_contract(log) || !self.is_target_event(log.topic0()) {
+					continue;
+				}
+				// retried, then skipped alone: an error used to end run() and drop the rest of
+				// the batch, which a restarted run() (past bootstrap) never fetches again
+				if let Err(error) =
+					crate::retry_default(|| self.process_confirmed_log(log, false)).await
+				{
+					br_primitives::log_and_capture!(
+						error,
+						&self.client.get_chain_name(),
+						SUB_LOG_TARGET,
+						self.client.address().await,
+						"❗️ Skipping Socket log (tx: {:?}) after retries: {:?}",
+						log.transaction_hash,
+						error
+					);
 				}
 			}
 		}
@@ -705,7 +751,7 @@ where
 			// Cache the fetched logs so SocketRelayHandler can reuse them without
 			// issuing a duplicate eth_getLogs for the same block range.
 			self.bootstrap_shared_data
-				.set_bootstrap_socket_logs(self.client.chain_id(), logs.clone())
+				.set_bootstrap_socket_logs(self.client.chain_id(), to_block, logs.clone())
 				.await;
 		}
 

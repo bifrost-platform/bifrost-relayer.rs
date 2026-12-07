@@ -66,17 +66,27 @@ impl From<Vec<Signature>> for Signatures {
 	}
 }
 
-impl From<Signatures> for Vec<Signature> {
-	fn from(signatures: Signatures) -> Self {
-		let mut res = Vec::with_capacity(signatures.r.len());
-		for idx in 0..signatures.r.len() {
-			let r = signatures.r[idx].into();
-			let s = signatures.s[idx].into();
-			let v = (signatures.v[idx] - 27) != 0;
-			res.push(Signature::new(r, s, v));
-		}
+/// `Signatures` from an RPC answer whose `r`, `s` and `v` lengths differ or whose `v` is not 27/28.
+#[derive(Debug, thiserror::Error)]
+#[error("malformed signatures: {0}")]
+pub struct MalformedSignatures(&'static str);
 
-		res
+impl TryFrom<Signatures> for Vec<Signature> {
+	type Error = MalformedSignatures;
+
+	fn try_from(signatures: Signatures) -> Result<Self, Self::Error> {
+		let Signatures { r, s, v } = signatures;
+		if s.len() != r.len() || v.len() != r.len() {
+			return Err(MalformedSignatures("r, s and v lengths differ"));
+		}
+		r.iter()
+			.zip(&s)
+			.zip(v.iter())
+			.map(|((r, s), v)| match v {
+				27 | 28 => Ok(Signature::new((*r).into(), (*s).into(), *v == 28)),
+				_ => Err(MalformedSignatures("v is not 27 or 28")),
+			})
+			.collect()
 	}
 }
 
@@ -131,3 +141,22 @@ use alloy::{
 };
 
 pub type SocketInstance<F, P, N> = SocketContractInstance<Arc<FillProvider<F, P, N>>, N>;
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn signatures(r: usize, s: usize, v: &[u8]) -> Signatures {
+		Signatures { r: vec![B256::ZERO; r], s: vec![B256::ZERO; s], v: Bytes::from(v.to_vec()) }
+	}
+
+	#[test]
+	fn malformed_signatures_are_errors_not_panics() {
+		assert_eq!(Vec::<Signature>::try_from(signatures(2, 2, &[27, 28])).unwrap().len(), 2);
+		// lengths differ: used to index past the end of `s` or `v`
+		assert!(Vec::<Signature>::try_from(signatures(2, 1, &[27, 28])).is_err());
+		assert!(Vec::<Signature>::try_from(signatures(2, 2, &[27])).is_err());
+		// v below 27 used to underflow
+		assert!(Vec::<Signature>::try_from(signatures(1, 1, &[1])).is_err());
+	}
+}

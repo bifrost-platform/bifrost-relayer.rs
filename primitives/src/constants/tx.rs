@@ -34,11 +34,12 @@ pub const DEFAULT_TX_TIMEOUT_MS: u64 = 60000;
 /// behind the chain, holding the transaction until they catch up.
 pub const NATIVE_TX_TIMEOUT_MS: u64 = 180_000;
 
-/// The coefficient that will be multiplied on the max fee.
-pub const MAX_FEE_COEFFICIENT: u64 = 2;
+/// The fixed gas price of relayer transactions on Bifrost (1000 Gwei).
+pub const NATIVE_GAS_PRICE: u128 = 1_000_000_000_000;
 
-/// The coefficient that will be multiplied on the max priority fee.
-pub const MAX_PRIORITY_FEE_COEFFICIENT: u64 = 2;
+/// While flushing stalled transactions, a replacement's fee per gas is capped at this multiple
+/// of the current network fee (of `NATIVE_GAS_PRICE` on Bifrost).
+pub const MAX_FEE_COEFFICIENT: u128 = 2;
 
 /// The interval in milliseconds before retrying a failed roundup relay to an external chain.
 pub const ROUNDUP_RELAY_RETRY_INTERVAL_MS: u64 = 180_000; // 3 minutes

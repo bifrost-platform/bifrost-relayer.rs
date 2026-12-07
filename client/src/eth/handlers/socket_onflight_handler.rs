@@ -11,7 +11,8 @@ use alloy::{
 	network::Network,
 	primitives::{B256, ChainId, keccak256},
 	providers::{Provider, WalletProvider, fillers::TxFiller},
-	sol_types::SolType,
+	rpc::types::{Filter, Log},
+	sol_types::{SolEvent, SolType},
 };
 use eyre::Result;
 use subxt::{OnlineClient, rpcs::LegacyRpcMethods, utils::H256};
@@ -19,7 +20,10 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use br_primitives::{
 	bootstrap::BootstrapSharedData,
-	contracts::socket::Socket_Struct::{Instruction, RequestID, Socket_Message, Task_Params},
+	contracts::socket::{
+		Socket_Struct::{Instruction, RequestID, Socket_Message, Task_Params},
+		SocketContract::Socket,
+	},
 	eth::BootstrapState,
 	substrate::{CustomConfig, bifrost_runtime, create_rpc_client},
 	utils::sub_display_format,
@@ -28,6 +32,13 @@ use br_primitives::{
 use crate::eth::{ClientMap, EthClient, traits::BootstrapHandler};
 
 const SUB_LOG_TARGET: &str = "socket-onflight-handler";
+
+/// Consecutive confirmation checks that find the source transaction without the approved Socket
+/// log (none visible, a different one, or a reverted receipt) before a Standard transfer is
+/// given up. One check per Bifrost block, so this is about five minutes: Bifrost RPC nodes have
+/// lagged about two minutes behind the heavy payout blocks after a roundup, and a load balancer
+/// can serve the receipt and the logs from nodes at different heights.
+const MAX_UNBACKED_CHECKS: u32 = 100;
 
 /// Message sent from SocketOnflightHandler to SocketRelayHandler.
 #[derive(Clone, Debug)]
@@ -64,14 +75,23 @@ struct PendingStandardTransfer {
 	src_block_number: u64,
 	/// The msg_hash (keccak256 of socket message) for processed_transfers tracking.
 	msg_hash: H256,
+	/// Consecutive checks that found the source transaction without the approved log.
+	unbacked_checks: u32,
 }
 
 /// Result of source transaction verification.
 enum TxVerificationResult {
-	/// Transaction is valid (receipt exists) with its block number.
+	/// Transaction succeeded and still emits the approved Socket message, with its block number.
 	Valid { block_number: Option<u64> },
 	/// Transaction receipt not found (reorged out completely).
 	NotFound,
+	/// Transaction is mined but reverted, or no longer emits the approved message (a re-mine
+	/// behind another request changes its sequence). The approval is not backed by the source
+	/// chain, so the transfer must never be relayed.
+	Mismatch,
+	/// Transaction succeeded but none of its Socket logs is visible yet, e.g. the provider has
+	/// not indexed the block on every backend. Checked again on the next tick.
+	LogsNotVisible,
 }
 
 /// The handler that processes `TransferPolled` events from Bifrost Substrate chain.
@@ -238,7 +258,7 @@ where
 			}
 
 			// Decode the socket message
-			let socket_message = match self.decode_socket_message(&transfer_info.socket_message) {
+			let socket_message = match decode_socket_message(&transfer_info.socket_message) {
 				Ok(msg) => msg,
 				Err(e) => {
 					br_primitives::log_and_capture!(
@@ -339,6 +359,7 @@ where
 					src_tx_id,
 					src_block_number,
 					msg_hash,
+					unbacked_checks: 0,
 				};
 
 				self.pending_standard_transfers.write().await.push(pending_transfer);
@@ -386,6 +407,9 @@ where
 		// Track msg_hashes to remove from processed_transfers (reorged out transfers)
 		let mut hashes_to_unmark: Vec<H256> = Vec::new();
 
+		// Track transfers whose source transaction was found without the approved log
+		let mut transfers_unbacked: Vec<usize> = Vec::new();
+
 		// Check each pending transfer
 		for (idx, transfer) in pending_transfers.iter().enumerate() {
 			let block_confirmations = self.get_block_confirmations(transfer.src_chain_id);
@@ -409,7 +433,14 @@ where
 			// Check if enough blocks have passed on the source chain
 			if current_src_block.saturating_sub(transfer.src_block_number) >= block_confirmations {
 				// Verify the source transaction and get its block number in a single RPC call
-				match self.verify_src_transaction(transfer.src_chain_id, transfer.src_tx_id).await {
+				match self
+					.verify_src_transaction(
+						transfer.src_chain_id,
+						transfer.src_tx_id,
+						&transfer.socket_message,
+					)
+					.await
+				{
 					Ok(TxVerificationResult::Valid { block_number }) => {
 						match block_number {
 							Some(tx_block) if tx_block == transfer.src_block_number => {
@@ -456,6 +487,42 @@ where
 						// if the Substrate chain still has the entry and it reappears
 						hashes_to_unmark.push(transfer.msg_hash);
 					},
+					Ok(
+						verdict @ (TxVerificationResult::Mismatch
+						| TxVerificationResult::LogsNotVisible),
+					) => {
+						let reason = match verdict {
+							TxVerificationResult::Mismatch => {
+								"reverted or emits a different message"
+							},
+							_ => "shows no Socket log",
+						};
+						if transfer.unbacked_checks + 1 < MAX_UNBACKED_CHECKS {
+							// may be a lagging log index or one inconsistent answer: check again
+							log::info!(
+								target: &self.bifrost_client.get_chain_name(),
+								"-[{}] Source tx {} {}, checking again next block",
+								sub_display_format(SUB_LOG_TARGET),
+								transfer.src_tx_id,
+								reason,
+							);
+							transfers_unbacked.push(idx);
+						} else {
+							// stays in processed_transfers: re-queueing it would only fail again
+							br_primitives::log_and_capture!(
+								warn,
+								&self.bifrost_client.get_chain_name(),
+								SUB_LOG_TARGET,
+								"⚠️ Standard transfer not relayed, source tx {} after {} checks: asset={}, seq={}, src_tx={}",
+								reason,
+								MAX_UNBACKED_CHECKS,
+								transfer.asset_index_hash,
+								transfer.sequence_id,
+								transfer.src_tx_id,
+							);
+							transfers_to_remove.push(idx);
+						}
+					},
 					Err(e) => {
 						log::warn!(
 							target: &self.bifrost_client.get_chain_name(),
@@ -475,6 +542,16 @@ where
 			for (idx, new_block) in transfers_to_update {
 				if idx < pending.len() {
 					pending[idx].src_block_number = new_block;
+					pending[idx].unbacked_checks = 0;
+				}
+			}
+		}
+
+		if !transfers_unbacked.is_empty() {
+			let mut pending = self.pending_standard_transfers.write().await;
+			for idx in transfers_unbacked {
+				if let Some(transfer) = pending.get_mut(idx) {
+					transfer.unbacked_checks += 1;
 				}
 			}
 		}
@@ -584,12 +661,13 @@ where
 		Ok(client.get_block_number().await?)
 	}
 
-	/// Verify that the source transaction still exists on the source chain and return its block number.
-	/// Returns Valid with block_number if receipt exists, NotFound if reorged out.
+	/// Verify that the source transaction still exists on the source chain, succeeded and still
+	/// emits `approved` from a socket contract, and return its block number.
 	async fn verify_src_transaction(
 		&self,
 		src_chain_id: ChainId,
 		src_tx_id: B256,
+		approved: &Socket_Message,
 	) -> Result<TxVerificationResult> {
 		use alloy::network::ReceiptResponse;
 
@@ -601,13 +679,29 @@ where
 				.ok_or_else(|| eyre::eyre!("Source chain client not found: {}", src_chain_id))?
 		};
 
-		// Get the transaction receipt (single RPC call for both verification and block number)
-		match client.get_transaction_receipt(src_tx_id).await? {
-			Some(receipt) => {
-				Ok(TxVerificationResult::Valid { block_number: receipt.block_number() })
-			},
-			None => Ok(TxVerificationResult::NotFound),
+		let Some(receipt) = client.get_transaction_receipt(src_tx_id).await? else {
+			return Ok(TxVerificationResult::NotFound);
+		};
+		let Some(block_number) = receipt.block_number() else {
+			return Ok(TxVerificationResult::Valid { block_number: None });
+		};
+		if !receipt.status() {
+			return Ok(TxVerificationResult::Mismatch);
 		}
+
+		// The receipt alone does not show what the transaction emitted after a reorg, so read
+		// its Socket logs from that block and compare them with the approved message.
+		let contracts = &client.protocol_contracts;
+		let mut addresses = vec![*contracts.socket.address()];
+		addresses.extend(contracts.legacy_socket.as_ref().map(|socket| *socket.address()));
+		addresses.extend(contracts.bitcoin_socket.as_ref().map(|socket| *socket.address()));
+		let filter = Filter::new()
+			.address(addresses)
+			.event_signature(Socket::SIGNATURE_HASH)
+			.from_block(block_number)
+			.to_block(block_number);
+		let logs = client.get_logs(&filter).await?;
+		Ok(src_logs_verdict(&logs, src_tx_id, approved, block_number))
 	}
 
 	/// Get the block number where the transaction was included.
@@ -662,7 +756,7 @@ where
 			}
 
 			// Decode the socket message
-			let socket_message = match self.decode_socket_message(&transfer_info.socket_message) {
+			let socket_message = match decode_socket_message(&transfer_info.socket_message) {
 				Ok(msg) => msg,
 				Err(e) => {
 					log::warn!(
@@ -729,6 +823,7 @@ where
 				src_tx_id,
 				src_block_number,
 				msg_hash,
+				unbacked_checks: 0,
 			};
 
 			self.pending_standard_transfers.write().await.push(pending_transfer);
@@ -749,50 +844,6 @@ where
 		}
 
 		Ok(())
-	}
-
-	/// Decode socket message bytes to Socket_Message struct.
-	fn decode_socket_message(&self, bytes: &[u8]) -> Result<Socket_Message> {
-		use alloy::sol_types::sol_data;
-
-		type SocketMessageTuple = (
-			(sol_data::FixedBytes<4>, sol_data::Uint<64>, sol_data::Uint<128>), // RequestID
-			sol_data::Uint<8>,                                                  // status
-			(sol_data::FixedBytes<4>, sol_data::FixedBytes<16>),                // Instruction
-			(
-				sol_data::FixedBytes<32>,
-				sol_data::FixedBytes<32>,
-				sol_data::Address,
-				sol_data::Address,
-				sol_data::Uint<256>,
-				sol_data::Bytes,
-			), // Params
-		);
-
-		let decoded = <SocketMessageTuple as SolType>::abi_decode(bytes)
-			.map_err(|e| eyre::eyre!("Failed to decode socket message: {}", e))?;
-
-		let (req_id_tuple, status, ins_code_tuple, params_tuple) = decoded;
-
-		let req_id = RequestID {
-			ChainIndex: req_id_tuple.0.into(),
-			round_id: req_id_tuple.1.try_into().unwrap_or(0),
-			sequence: req_id_tuple.2,
-		};
-
-		let ins_code =
-			Instruction { ChainIndex: ins_code_tuple.0.into(), RBCmethod: ins_code_tuple.1.into() };
-
-		let params = Task_Params {
-			tokenIDX0: params_tuple.0,
-			tokenIDX1: params_tuple.1,
-			refund: params_tuple.2,
-			to: params_tuple.3,
-			amount: params_tuple.4,
-			variants: params_tuple.5.into(),
-		};
-
-		Ok(Socket_Message { req_id, status: status.try_into().unwrap_or(0), ins_code, params })
 	}
 }
 
@@ -856,5 +907,165 @@ where
 
 	async fn get_bootstrap_events(&self) -> Result<Vec<alloy::rpc::types::Log>> {
 		Ok(vec![])
+	}
+}
+
+/// Decode socket message bytes to Socket_Message struct.
+fn decode_socket_message(bytes: &[u8]) -> Result<Socket_Message> {
+	use alloy::sol_types::sol_data;
+
+	type SocketMessageTuple = (
+		(sol_data::FixedBytes<4>, sol_data::Uint<64>, sol_data::Uint<128>), // RequestID
+		sol_data::Uint<8>,                                                  // status
+		(sol_data::FixedBytes<4>, sol_data::FixedBytes<16>),                // Instruction
+		(
+			sol_data::FixedBytes<32>,
+			sol_data::FixedBytes<32>,
+			sol_data::Address,
+			sol_data::Address,
+			sol_data::Uint<256>,
+			sol_data::Bytes,
+		), // Params
+	);
+
+	let decoded = <SocketMessageTuple as SolType>::abi_decode(bytes)
+		.map_err(|e| eyre::eyre!("Failed to decode socket message: {}", e))?;
+
+	let (req_id_tuple, status, ins_code_tuple, params_tuple) = decoded;
+
+	let req_id = RequestID {
+		ChainIndex: req_id_tuple.0.into(),
+		round_id: req_id_tuple.1.try_into().unwrap_or(0),
+		sequence: req_id_tuple.2,
+	};
+
+	let ins_code =
+		Instruction { ChainIndex: ins_code_tuple.0.into(), RBCmethod: ins_code_tuple.1.into() };
+
+	let params = Task_Params {
+		tokenIDX0: params_tuple.0,
+		tokenIDX1: params_tuple.1,
+		refund: params_tuple.2,
+		to: params_tuple.3,
+		amount: params_tuple.4,
+		variants: params_tuple.5.into(),
+	};
+
+	Ok(Socket_Message { req_id, status: status.try_into().unwrap_or(0), ins_code, params })
+}
+
+/// What the Socket logs found in the source transaction's block say about the approval.
+fn src_logs_verdict(
+	logs: &[Log],
+	src_tx_id: B256,
+	approved: &Socket_Message,
+	block_number: u64,
+) -> TxVerificationResult {
+	let mut tx_logs = logs.iter().filter(|log| log.transaction_hash == Some(src_tx_id)).peekable();
+	// a successful request always emits a Socket log: none visible is an indexing lag, not
+	// evidence against the approval
+	if tx_logs.peek().is_none() {
+		return TxVerificationResult::LogsNotVisible;
+	}
+	if tx_logs.any(|log| {
+		log.log_decode::<Socket>()
+			.is_ok_and(|socket| socket.inner.data.msg == *approved)
+	}) {
+		TxVerificationResult::Valid { block_number: Some(block_number) }
+	} else {
+		TxVerificationResult::Mismatch
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use alloy::{
+		primitives::{Address, Bytes, LogData, U256, address},
+		rpc::types::Log,
+	};
+
+	fn message() -> Socket_Message {
+		Socket_Message {
+			req_id: RequestID {
+				ChainIndex: [0, 0, 0x0b, 0xfc].into(),
+				round_id: 677,
+				sequence: 3446,
+			},
+			status: 1,
+			ins_code: Instruction {
+				ChainIndex: [0, 0, 0x0b, 0xfc].into(),
+				RBCmethod: [3, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].into(),
+			},
+			params: Task_Params {
+				tokenIDX0: B256::repeat_byte(1),
+				tokenIDX1: B256::repeat_byte(2),
+				refund: address!("0x24d0fff5601e50647f791607b1c2b6c1e0360326"),
+				to: Address::repeat_byte(3),
+				amount: U256::from(10u64).pow(U256::from(18)),
+				variants: Bytes::from_static(&[0xab, 0xcd]),
+			},
+		}
+	}
+
+	/// The approved message (pallet storage bytes, as SocketQueuePoller submits them) and the
+	/// source chain's Socket log must decode to equal structs, or every Standard transfer would
+	/// be treated as a mismatch and never relayed.
+	#[test]
+	fn stored_and_logged_messages_compare_equal() {
+		let msg = message();
+		let stored = decode_socket_message(&Vec::<u8>::from(msg.clone()));
+		let log = Log {
+			inner: alloy::primitives::Log {
+				address: Address::ZERO,
+				data: LogData::from(&Socket { msg: msg.clone() }),
+			},
+			..Default::default()
+		};
+		let logged = log.log_decode::<Socket>().unwrap().inner.data.msg;
+
+		assert_eq!(stored.unwrap(), logged);
+		let mut other = msg;
+		other.req_id.sequence += 1;
+		assert_ne!(logged, other);
+	}
+
+	fn socket_log(tx: B256, msg: &Socket_Message) -> Log {
+		Log {
+			inner: alloy::primitives::Log {
+				address: Address::ZERO,
+				data: LogData::from(&Socket { msg: msg.clone() }),
+			},
+			transaction_hash: Some(tx),
+			..Default::default()
+		}
+	}
+
+	#[test]
+	fn source_logs_decide_between_relay_retry_and_reject() {
+		let (tx, other_tx) = (B256::repeat_byte(1), B256::repeat_byte(2));
+		let approved = message();
+		let mut resequenced = approved.clone();
+		resequenced.req_id.sequence += 1;
+
+		// the approved message is there
+		assert!(matches!(
+			src_logs_verdict(&[socket_log(tx, &approved)], tx, &approved, 7),
+			TxVerificationResult::Valid { block_number: Some(7) }
+		));
+		// nothing of this transaction is visible yet (lagging log index): retry, not reject
+		assert!(matches!(
+			src_logs_verdict(&[], tx, &approved, 7),
+			TxVerificationResult::LogsNotVisible
+		));
+		assert!(matches!(
+			src_logs_verdict(&[socket_log(other_tx, &approved)], tx, &approved, 7),
+			TxVerificationResult::LogsNotVisible
+		));
+		// re-mined behind another request: the same transaction now carries another sequence
+		assert!(matches!(
+			src_logs_verdict(&[socket_log(tx, &resequenced)], tx, &approved, 7),
+			TxVerificationResult::Mismatch
+		));
 	}
 }

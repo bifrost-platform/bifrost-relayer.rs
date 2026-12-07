@@ -67,17 +67,25 @@ impl Config for CustomConfig {
 	type AssetId = u32;
 }
 
-pub async fn initialize_sub_client(mut url: Url) -> OnlineClient<CustomConfig> {
-	if url.scheme() == "https" {
-		url.set_scheme("wss").expect(INVALID_PROVIDER_URL);
-	} else {
-		url.set_scheme("ws").expect(INVALID_PROVIDER_URL);
-	};
+/// The Bifrost substrate client could not be set up. Worker tasks return it to their restart
+/// loop instead of panicking, which would stop the whole relayer.
+#[derive(Debug, thiserror::Error)]
+#[error("Bifrost substrate client setup failed: {0}")]
+pub struct SubClientError(String);
 
-	let rpc_client = create_rpc_client(url.as_str()).await.expect(INVALID_PROVIDER_URL);
+pub async fn initialize_sub_client(
+	mut url: Url,
+) -> Result<OnlineClient<CustomConfig>, SubClientError> {
+	let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+	url.set_scheme(scheme)
+		.map_err(|_| SubClientError(format!("cannot use {scheme}")))?;
+
+	let rpc_client = create_rpc_client(url.as_str())
+		.await
+		.map_err(|e| SubClientError(e.to_string()))?;
 	OnlineClient::<CustomConfig>::from_rpc_client(rpc_client)
 		.await
-		.expect(INVALID_PROVIDER_URL)
+		.map_err(|e| SubClientError(e.to_string()))
 }
 
 /// Create an `RpcClient` with an increased max WebSocket response body size.
