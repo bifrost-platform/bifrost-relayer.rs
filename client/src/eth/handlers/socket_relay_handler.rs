@@ -19,7 +19,7 @@ use tokio::sync::{broadcast::Receiver, mpsc::UnboundedSender};
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 
 use br_primitives::{
-	bootstrap::BootstrapSharedData,
+	bootstrap::{BootstrapSharedData, LogsAtHead},
 	constants::{
 		cli::DEFAULT_BOOTSTRAP_ROUND_OFFSET, config::BOOTSTRAP_BLOCK_CHUNK_SIZE,
 		errors::INVALID_CHAIN_ID, tx::SOCKET_RELAY_RETRY_INTERVAL_MS,
@@ -301,7 +301,17 @@ where
 				let decoded_socket = decoded_log.inner.data;
 
 				let msg = decoded_socket.msg.clone();
-				let status = SocketEventStatus::from(msg.status);
+				// the contracts never emit an unknown status; skip it rather than panic the task
+				let Ok(status) = SocketEventStatus::try_from(msg.status) else {
+					log::warn!(
+						target: &self.client.get_chain_name(),
+						"-[{}] ⚠️  Skipping Socket log with unknown status {} (tx: {:?})",
+						sub_display_format(SUB_LOG_TARGET),
+						msg.status,
+						log.transaction_hash,
+					);
+					return Ok(());
+				};
 
 				if self.exceeds_max_socket_message_bytes(&msg, SUB_LOG_TARGET).await? {
 					return Ok(());
@@ -468,7 +478,7 @@ where
 		&self,
 		mut msg: Socket_Message,
 	) -> Result<(Signatures, bool)> {
-		let status = SocketEventStatus::from(msg.status);
+		let status = SocketEventStatus::try_from(msg.status)?;
 		let mut is_external = false;
 		let signatures = match status {
 			SocketEventStatus::Requested | SocketEventStatus::Failed => Signatures::default(),
@@ -499,7 +509,7 @@ where
 		&self,
 		mut msg: Socket_Message,
 	) -> Result<(Signatures, bool)> {
-		let status = SocketEventStatus::from(msg.status);
+		let status = SocketEventStatus::try_from(msg.status)?;
 		let mut is_external = false;
 		let signatures = match status {
 			SocketEventStatus::Requested => {
@@ -715,8 +725,8 @@ where
 
 	/// Verify that an event still exists on-chain and find its current block.
 	/// Returns Ok(Some(block_number)) if the emitting transaction is mined and still
-	/// carries a log from the socket contract, Ok(None) otherwise (transaction
-	/// missing, still in the mempool, or re-mined without the log).
+	/// carries the same log (topics and data) from the socket contract, Ok(None) otherwise
+	/// (transaction missing, still in the mempool, or re-mined without that log).
 	async fn verify_event_on_chain(&self, event: &PendingEvent) -> Result<Option<u64>> {
 		let log = &event.log;
 		let tx_hash = log.transaction_hash;
@@ -739,7 +749,13 @@ where
 
 					let logs = self.client.get_logs(&filter).await?;
 
-					if logs.iter().any(|l| l.transaction_hash == Some(tx_hash)) {
+					// The content must match too: a re-mine can give the transaction a
+					// different request ID (its sequence is assigned at execution). The stale
+					// copy is then dropped as absent, and EventManager's confirmed-block
+					// backstop delivers the canonical log as a new event.
+					if logs.iter().any(|l| {
+						l.transaction_hash == Some(tx_hash) && l.inner.data == log.inner.data
+					}) {
 						return Ok(Some(current_block));
 					}
 				}
@@ -806,7 +822,7 @@ where
 		metadata: SocketRelayMetadata,
 		is_inbound: bool,
 	) -> Result<()> {
-		let status = SocketEventStatus::from(socket_msg.status);
+		let status = SocketEventStatus::try_from(socket_msg.status)?;
 
 		let relay_tx_chain_id = if is_inbound {
 			self.get_inbound_relay_tx_chain_id(status, metadata.src_chain_id, metadata.dst_chain_id)
@@ -873,6 +889,18 @@ where
 					let bit_set = (mask >> U256::from(socket_msg.status)) & U256::from(1u64)
 						== U256::from(1u64);
 					if bit_set {
+						// voted already, possibly before a restart: still arm this relayer's
+						// rollback timer, which lives only in memory and is otherwise armed only
+						// when the vote is sent. Without it, this relayer would never vote to roll
+						// back a request whose execution fails. An armed request is not re-armed.
+						if self.is_executable(metadata.is_inbound, metadata.status) {
+							self.send_rollbackable_request(
+								relay_tx_chain_id,
+								metadata.clone(),
+								socket_msg.clone(),
+							)
+							.await;
+						}
 						log::debug!(
 							target: &self.client.get_chain_name(),
 							"-[{}] skipping {} — pollFilter bit {} already set for relayer {}",
@@ -1085,7 +1113,7 @@ where
 					.await?
 			};
 			return Ok(matches!(
-				SocketEventStatus::from(&request.field[0]),
+				SocketEventStatus::try_from(&request.field[0])?,
 				SocketEventStatus::Committed | SocketEventStatus::Rollbacked
 			));
 		}
@@ -1108,7 +1136,8 @@ where
 		match log.log_decode::<Socket>() {
 			Ok(decoded_log) => {
 				let msg = &decoded_log.inner.data.msg;
-				let status = SocketEventStatus::from(msg.status);
+				// an unknown status goes to the pending queue, where process_confirmed_log skips it
+				let status = SocketEventStatus::try_from(msg.status).ok()?;
 				let dst_chain_id = Into::<u32>::into(msg.ins_code.ChainIndex) as ChainId;
 				let is_inbound = self.is_inbound_sequence(dst_chain_id);
 
@@ -1330,7 +1359,7 @@ where
 		metadata: SocketRelayMetadata,
 	) -> Result<()> {
 		let dst = Into::<u32>::into(msg.ins_code.ChainIndex) as ChainId;
-		let status = SocketEventStatus::from(msg.status);
+		let status = SocketEventStatus::try_from(msg.status)?;
 
 		if let Some(bitcoin_chain_id) = self.client.get_bitcoin_chain_id() {
 			// it should be a BRP outbound request (bifrost to bitcoin)
@@ -1411,9 +1440,46 @@ where
 	async fn bootstrap(&self) -> Result<()> {
 		self.wait_for_bootstrap_state(BootstrapState::BootstrapSocketRelay).await?;
 
-		let logs = self.get_bootstrap_events().await?;
+		// The replay window ends at `fetched_at`, the chain head when the logs were fetched
+		// (possibly by SocketQueuePoller, a while ago). Logs not yet `block_confirmations` deep
+		// then wait in the live confirmation queue (and get its on-chain re-check), exactly as if
+		// they had been seen live; deeper ones are processed now. Measuring against the head of
+		// now would skip the re-check for a shallow log that a reorg removed since.
+		let (fetched_at, logs) = self.bootstrap_events_with_head().await?;
+		let block_confirmations = self.client.metadata.block_confirmations;
 		for log in logs {
-			self.process_confirmed_log(&log, true).await?;
+			let block_number = log.block_number.unwrap_or(fetched_at);
+			if fetched_at.saturating_sub(block_number) < block_confirmations
+				&& self.should_process_immediately(&log) != Some(true)
+			{
+				let mut pending = self.pending_events.write().await;
+				// a restart after a partly failed bootstrap replays logs it already queued
+				let queued = pending.iter().any(|event| {
+					event.log.transaction_hash == log.transaction_hash
+						&& event.log.inner == log.inner
+				});
+				if !queued {
+					pending.push(PendingEvent { log, block_number, absent_checks: 0 });
+				}
+				continue;
+			}
+			// one failing log must not stop the replay: it is retried, then skipped and logged,
+			// as the live path does. Aborting would restart bootstrap on the same log until it
+			// left the window (e.g. a round outside the relay-manager cache reverts every
+			// time), with every other chain's handlers waiting for this chain meanwhile.
+			if let Err(error) =
+				crate::retry_default(|| self.process_confirmed_log(&log, true)).await
+			{
+				br_primitives::log_and_capture!(
+					error,
+					&self.client.get_chain_name(),
+					SUB_LOG_TARGET,
+					self.client.address().await,
+					"❗️ Skipping bootstrap Socket log (tx: {:?}) after retries: {:?}",
+					log.transaction_hash,
+					error
+				);
+			}
 		}
 
 		self.set_bootstrap_state(BootstrapState::NormalStart).await;
@@ -1426,6 +1492,17 @@ where
 	}
 
 	async fn get_bootstrap_events(&self) -> Result<Vec<Log>> {
+		Ok(self.bootstrap_events_with_head().await?.1)
+	}
+}
+
+impl<F, P, N: Network> SocketRelayHandler<F, P, N>
+where
+	F: TxFiller<N> + WalletProvider<N>,
+	P: Provider<N>,
+{
+	/// The bootstrap Socket logs and the chain head they were fetched at.
+	async fn bootstrap_events_with_head(&self) -> Result<LogsAtHead> {
 		let chain_id = self.client.chain_id();
 
 		// Reuse logs cached by SocketQueuePoller (which runs first in
@@ -1436,14 +1513,14 @@ where
 				target: &self.client.get_chain_name(),
 				"-[{}] ⚙️  [Bootstrap mode] Reusing {} cached Socket events (no duplicate eth_getLogs)",
 				sub_display_format(SUB_LOG_TARGET),
-				cached.len(),
+				cached.1.len(),
 			);
 			return Ok(cached);
 		}
 
 		// Fallback: fetch directly when no cache is available (e.g. bootstrap
 		// ran without SocketQueuePoller, or cache was already consumed).
-		let mut logs = vec![];
+		let (mut fetched_at, mut logs) = (0, vec![]);
 
 		if let Some(bootstrap_config) = &self.bootstrap_shared_data.bootstrap_config {
 			let round_info = if self.client.metadata.is_native {
@@ -1463,6 +1540,7 @@ where
 			let latest_block_number = self.client.get_block_number().await?;
 			let mut from_block = latest_block_number.saturating_sub(bootstrap_offset_height);
 			let to_block = latest_block_number;
+			fetched_at = to_block;
 
 			log::warn!(
 				target: &self.client.get_chain_name(),
@@ -1497,7 +1575,7 @@ where
 			}
 		}
 
-		Ok(logs)
+		Ok((fetched_at, logs))
 	}
 }
 

@@ -1,12 +1,11 @@
 use std::{collections::BTreeMap, fmt::Error};
 
-use alloy::primitives::utils::parse_ether;
 use br_primitives::periodic::PriceResponse;
 use eyre::Result;
 use reqwest::{Client, Url};
 use serde::Deserialize;
 
-use crate::traits::PriceFetcher;
+use crate::{price_source::parse_unsigned_ether, traits::PriceFetcher};
 
 #[derive(Debug, Clone, Deserialize)]
 struct Inner {
@@ -36,7 +35,10 @@ impl PriceFetcher for KucoinPriceFetcher {
 
 		let res = &self._send_request(url).await?.data;
 
-		Ok(PriceResponse { price: parse_ether(&res.last)?, volume: parse_ether(&res.vol)? })
+		Ok(PriceResponse {
+			price: parse_unsigned_ether(&res.last)?,
+			volume: parse_unsigned_ether(&res.vol)?,
+		})
 	}
 
 	async fn get_tickers(&self) -> Result<BTreeMap<String, PriceResponse>> {

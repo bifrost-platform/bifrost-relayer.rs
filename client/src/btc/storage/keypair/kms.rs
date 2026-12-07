@@ -41,7 +41,7 @@ impl KeypairStorageT for KmsKeypairStorage {
 		&self,
 		psbt: &mut Psbt,
 	) -> Result<SigningKeysMap, (SigningKeysMap, SigningErrors)> {
-		Ok(psbt.sign(self, &Secp256k1::new())?)
+		sign_all_or_nothing(self, psbt)
 	}
 
 	async fn keys(&self) -> Vec<Vec<u8>> {
@@ -57,49 +57,52 @@ impl KeypairStorageT for KmsKeypairStorage {
 			.expect(KEYSTORE_INTERNAL_ERROR)
 	}
 
-	async fn encrypt_key(&self, key: &[u8]) -> Vec<u8> {
+	async fn encrypt_key(&self, key: &[u8]) -> Result<Vec<u8>> {
 		let encrypted_key = self
 			.client
 			.encrypt()
 			.key_id(self.key_id.clone())
 			.plaintext(Blob::new(key))
 			.send()
-			.await
-			.expect("Failed to encrypt");
-		encrypted_key.ciphertext_blob.expect("Failed to encrypt").as_ref().to_vec()
+			.await?;
+		Ok(encrypted_key
+			.ciphertext_blob
+			.ok_or_else(|| eyre!("KMS encrypt returned no ciphertext"))?
+			.into_inner())
 	}
 
-	async fn decrypt_key(&self, key: &[u8]) -> Vec<u8> {
+	async fn decrypt_key(&self, key: &[u8]) -> Result<Vec<u8>> {
 		let decrypt_result = self
 			.client
 			.decrypt()
 			.key_id(self.key_id.clone())
 			.ciphertext_blob(Blob::new(key))
 			.send()
-			.await
-			.expect("Failed to decrypt");
-
-		decrypt_result.plaintext.expect("Failed to decrypt").into_inner()
+			.await?;
+		Ok(decrypt_result
+			.plaintext
+			.ok_or_else(|| eyre!("KMS decrypt returned no plaintext"))?
+			.into_inner())
 	}
 
-	async fn insert_key(&self, public_key: &[u8], private_key: &[u8]) {
+	async fn insert_key(&self, public_key: &[u8], private_key: &[u8]) -> Result<()> {
 		self.inner
-			.db()
+			.try_db()?
 			.insert(ECDSA, &hex::encode(private_key), public_key)
-			.expect(KEYSTORE_INTERNAL_ERROR)
+			.map_err(|_| eyre!(KEYSTORE_INTERNAL_ERROR))
 	}
 
 	#[cfg(test)]
 	async fn test_get_key(
 		&self,
 		key_request: KeyRequest,
-	) -> Result<Option<PrivateKey>, GetKeyError> {
+	) -> Result<Option<PrivateKey>, KeystoreError> {
 		self.get_key(key_request, &Secp256k1::signing_only())
 	}
 }
 
 impl GetKey for KmsKeypairStorage {
-	type Error = GetKeyError;
+	type Error = KeystoreError;
 
 	fn get_key<C: Signing>(
 		&self,
@@ -107,36 +110,12 @@ impl GetKey for KmsKeypairStorage {
 		secp: &Secp256k1<C>,
 	) -> Result<Option<PrivateKey>, Self::Error> {
 		match key_request {
-			KeyRequest::Pubkey(pk) => {
-				match self.inner.db().raw_keystore_value::<AppPair>(
-					&AppPublic::from_slice(pk.inner.serialize().as_slice())
-						.expect(KEYSTORE_INTERNAL_ERROR),
-				) {
-					Ok(value) => {
-						if let Some(value) = value {
-							let decoded =
-								hex::decode(value.as_bytes()).expect(KEYSTORE_INTERNAL_ERROR);
-							let mut seed = tokio::task::block_in_place(|| {
-								tokio::runtime::Handle::current()
-									.block_on(self.decrypt_key(&decoded))
-							});
-							let private_key = PrivateKey::from_slice(&seed, self.inner.network)
-								.expect(KEYSTORE_INTERNAL_ERROR);
-							if private_key.public_key(secp) != pk {
-								panic!("{}", KEYSTORE_DECRYPTION_ERROR);
-							}
-							seed.zeroize();
-							Ok(Some(private_key))
-						} else {
-							Ok(None)
-						}
-					},
-					Err(err) => {
-						panic!("{:?}", err)
-					},
-				}
-			},
-			_ => Err(GetKeyError::NotSupported),
+			KeyRequest::Pubkey(pk) => read_private_key(&self.inner, pk, secp, |stored| {
+				tokio::task::block_in_place(|| {
+					tokio::runtime::Handle::current().block_on(self.decrypt_key(&stored))
+				})
+			}),
+			_ => Err(KeystoreError::NotSupported),
 		}
 	}
 }

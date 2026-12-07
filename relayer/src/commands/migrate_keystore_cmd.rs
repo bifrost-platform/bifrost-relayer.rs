@@ -152,17 +152,26 @@ impl MigrateKeystoreCmd {
 				new_keystore
 					.insert_key(
 						&key,
-						&new_keystore.encrypt_key(pair.into_inner().seed().as_slice()).await,
+						&new_keystore
+							.encrypt_key(pair.into_inner().seed().as_slice())
+							.await
+							.expect("Failed to encrypt"),
 					)
-					.await;
+					.await
+					.expect("Failed to insert key");
 			} else {
 				let value =
 					old_keystore.raw_keystore_value(&key).await.expect("Failed to get key pair");
 				let decoded_value = hex::decode(value.as_bytes()).expect("Failed to decode");
-				let private_key = old_keystore.decrypt_key(&decoded_value).await;
+				let private_key =
+					old_keystore.decrypt_key(&decoded_value).await.expect("Failed to decrypt");
 				new_keystore
-					.insert_key(&key, &new_keystore.encrypt_key(&private_key).await)
-					.await;
+					.insert_key(
+						&key,
+						&new_keystore.encrypt_key(&private_key).await.expect("Failed to encrypt"),
+					)
+					.await
+					.expect("Failed to insert key");
 			}
 		}
 

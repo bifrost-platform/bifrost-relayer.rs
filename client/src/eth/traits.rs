@@ -166,7 +166,7 @@ where
 			.call()
 			.await?;
 
-		let mut keyed = Vec::<Signature>::from(signatures)
+		let mut keyed = Vec::<Signature>::try_from(signatures)?
 			.into_iter()
 			.map(|sig| recover_message(sig, &msg.abi_encode()).map(|addr| (addr, sig)))
 			.collect::<Result<Vec<_>, _>>()?;
@@ -266,9 +266,11 @@ pub trait BootstrapHandler {
 
 /// Formats the identifying fields of a socket message for hook-related logs.
 pub fn hook_msg_info(msg: &Socket_Message) -> String {
+	let status = SocketEventStatus::try_from(msg.status)
+		.map_or_else(|err| err.to_string(), |status| format!("{status:?}"));
 	format!(
-		"Socket({:?}-{}, {} -> {}, round: {})",
-		SocketEventStatus::from(msg.status),
+		"Socket({}-{}, {} -> {}, round: {})",
+		status,
 		msg.req_id.sequence,
 		Into::<u32>::into(msg.req_id.ChainIndex),
 		Into::<u32>::into(msg.ins_code.ChainIndex),
@@ -449,10 +451,8 @@ where
 		msg: &Socket_Message,
 		expected_status: SocketEventStatus,
 	) -> Result<Option<Variants>> {
-		let status = SocketEventStatus::from(msg.status);
-
-		// Check if status matches expected
-		if status != expected_status {
+		// Check if status matches expected (an unknown status never does)
+		if SocketEventStatus::try_from(msg.status).ok() != Some(expected_status) {
 			return Ok(None);
 		}
 

@@ -124,7 +124,7 @@ where
 		// src-side terminal: Committed/Rollbacked closes the round trip
 		// unambiguously. Skipped when src isn't queryable here.
 		if let Some(src_request) = src_request {
-			let src_status = SocketEventStatus::from(&src_request.field[0]);
+			let src_status = SocketEventStatus::try_from(&src_request.field[0])?;
 			match src_status {
 				SocketEventStatus::Committed | SocketEventStatus::Rollbacked => return Ok(true),
 				_ => (),
@@ -134,7 +134,7 @@ where
 		// dst-side terminal: Inbound has 4 terminal statuses (the relayer
 		// stops voting at any of them), Outbound has 2.
 		if let Some(dst_request) = dst_request {
-			let dst_status = SocketEventStatus::from(&dst_request.field[0]);
+			let dst_status = SocketEventStatus::try_from(&dst_request.field[0])?;
 			if self.is_inbound_sequence(dst_chain_id) {
 				match dst_status {
 					SocketEventStatus::Executed
@@ -194,11 +194,11 @@ where
 
 	/// Tries to rollback the given socket message.
 	async fn try_rollback(&self, socket_msg: &Socket_Message) -> Result<()> {
-		let status = SocketEventStatus::from(socket_msg.status);
+		let status = SocketEventStatus::try_from(socket_msg.status)?;
 		match status {
 			SocketEventStatus::Requested => self.try_rollback_inbound(socket_msg).await,
 			SocketEventStatus::Accepted => self.try_rollback_outbound(socket_msg).await?,
-			_ => panic!("Trying rollback on an invalid socket event status"),
+			_ => return Err(eyre::eyre!("cannot roll back a {status:?} socket message")),
 		}
 
 		Ok(())
@@ -347,12 +347,30 @@ where
 			{
 				self.receive(latest_block.header().timestamp());
 
+				// a failing entry (e.g. its chain's RPC is down) is skipped for this pass and kept
+				// for the next one, so it cannot block the entries after it
 				for (key, rollback_msg) in self.rollback_msgs.clone() {
+					let req_id = &rollback_msg.socket_msg.req_id;
 					// ignore if the request has already been processed.
 					// it should be removed from the local storage.
-					if self.is_request_executed(&rollback_msg.socket_msg).await? {
-						handled_keys.push(key);
-						continue;
+					match self.is_request_executed(&rollback_msg.socket_msg).await {
+						Ok(true) => {
+							handled_keys.push(key);
+							continue;
+						},
+						Ok(false) => {},
+						Err(error) => {
+							br_primitives::log_and_capture!(
+								warn,
+								&self.client.get_chain_name(),
+								SUB_LOG_TARGET,
+								"⚠️  Skipping rollback check of request {}-{} this pass: {:?}",
+								Into::<u32>::into(req_id.ChainIndex),
+								req_id.sequence,
+								error
+							);
+							continue;
+						},
 					}
 					// ignore if the required interval didn't pass.
 					if !self.is_request_timeout(
@@ -362,8 +380,35 @@ where
 						continue;
 					}
 					// the pending request has not been processed in the waiting period. rollback should be handled.
-					self.try_rollback(&rollback_msg.socket_msg).await?;
-					handled_keys.push(key);
+					if let Err(error) = self.try_rollback(&rollback_msg.socket_msg).await {
+						br_primitives::log_and_capture!(
+							error,
+							&self.client.get_chain_name(),
+							SUB_LOG_TARGET,
+							"❗️ Rollback of request {}-{} failed, retrying next pass: {:?}",
+							Into::<u32>::into(req_id.ChainIndex),
+							req_id.sequence,
+							error
+						);
+						continue;
+					}
+					// kept until the request is seen executed: the send is fire-and-forget, so a
+					// rollback transaction that failed or was dropped is sent again next interval
+					let now = latest_block.header().timestamp();
+					if let Some(entry) = self.rollback_msgs.get_mut(&key)
+						&& !entry.rearm(now)
+					{
+						br_primitives::log_and_capture!(
+							warn,
+							&self.client.get_chain_name(),
+							SUB_LOG_TARGET,
+							"⚠️  Giving up rollback of request {}-{} after {} attempts",
+							Into::<u32>::into(req_id.ChainIndex),
+							req_id.sequence,
+							entry.attempts
+						);
+						handled_keys.push(key);
+					}
 				}
 			}
 			for key in handled_keys {

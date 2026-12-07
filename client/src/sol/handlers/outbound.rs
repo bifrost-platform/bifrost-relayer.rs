@@ -662,18 +662,21 @@ where
 	/// EVM Socket — status as-is, empty sigs (the EVM `SocketRelayHandler`
 	/// convention for a destination execution result).
 	async fn handle_commit_event(&self, ev: &Event) {
-		let status = SocketEventStatus::from(ev.status);
-		if !matches!(status, SocketEventStatus::Executed | SocketEventStatus::Reverted) {
-			log::debug!(
-				target: &self.client.get_chain_name(),
-				"-[{}] skipping non-terminal outbound event status={:?} seq={} sig={}",
-				sub_display_format(SUB_LOG_TARGET),
-				status,
-				ev.sequence,
-				ev.signature,
-			);
-			return;
-		}
+		// an unknown status is skipped like a non-terminal one, not a panic of the task
+		let status = match SocketEventStatus::try_from(ev.status) {
+			Ok(status @ (SocketEventStatus::Executed | SocketEventStatus::Reverted)) => status,
+			status => {
+				log::debug!(
+					target: &self.client.get_chain_name(),
+					"-[{}] skipping non-terminal outbound event status={:?} seq={} sig={}",
+					sub_display_format(SUB_LOG_TARGET),
+					status,
+					ev.sequence,
+					ev.signature,
+				);
+				return;
+			},
+		};
 
 		// Avoid the RPC round-trip + tx build if we can't participate this
 		// round.

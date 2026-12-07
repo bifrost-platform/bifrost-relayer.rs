@@ -314,11 +314,42 @@ where
 {
 	async fn run(&mut self) -> Result<()> {
 		self.wait_for_all_chains_bootstrapped().await?;
-		while let Some(Ok(msg)) = self.event_stream.next().await {
-			if !self.bfc_client.is_selected_relayer().await?
-				|| !self.is_target_event(msg.event_type)
-			{
+		while let Some(item) = self.event_stream.next().await {
+			let msg = match item {
+				Ok(msg) => msg,
+				// overwritten messages cannot be replayed: report the loss and go on
+				Err(lagged) => {
+					br_primitives::log_and_capture!(
+						warn,
+						&self.bfc_client.get_chain_name(),
+						SUB_LOG_TARGET,
+						self.bfc_client.address().await,
+						"⚠️  Bitcoin event stream {:?}, those deposits are not handled",
+						lagged
+					);
+					continue;
+				},
+			};
+			if !self.is_target_event(msg.event_type) {
 				continue;
+			}
+			// one failing call is retried, then skips only what it concerns: an error used to end
+			// run() and drop the rest of the block's events, which are never sent again
+			match crate::retry_default(|| self.bfc_client.is_selected_relayer()).await {
+				Ok(true) => {},
+				Ok(false) => continue,
+				Err(error) => {
+					br_primitives::log_and_capture!(
+						error,
+						&self.bfc_client.get_chain_name(),
+						SUB_LOG_TARGET,
+						self.bfc_client.address().await,
+						"❗️ Skipping Bitcoin block #{} inbound events, selection check failed: {:?}",
+						msg.block_number,
+						error
+					);
+					continue;
+				},
 			}
 
 			log::info!(
@@ -330,12 +361,26 @@ where
 			);
 
 			for mut event in msg.events {
+				let txid = event.txid;
 				event.txid = {
 					let mut slice: [u8; 32] = event.txid.to_byte_array();
 					slice.reverse();
 					Txid::from_slice(&slice)?
 				};
-				self.process_event(&event).await?;
+				// not retried as a whole: process_event retries each read itself, so the
+				// SubmitUtxos it has already queued is never queued again
+				if let Err(error) = self.process_event(&event).await {
+					br_primitives::log_and_capture!(
+						error,
+						&self.bfc_client.get_chain_name(),
+						SUB_LOG_TARGET,
+						self.bfc_client.address().await,
+						"❗️ Skipping Bitcoin deposit {}:{} after retries: {:?}",
+						txid,
+						event.index,
+						error
+					);
+				}
 			}
 		}
 
@@ -343,37 +388,26 @@ where
 	}
 
 	async fn process_event(&self, event: &Event) -> Result<()> {
-		if self.bfc_client.blaze_activation().await? {
-			self.submit_utxo(&event).await?;
+		// submit_utxo's only side effect, queueing the xt, is its last step and cannot fail
+		if crate::retry_default(|| self.bfc_client.blaze_activation()).await? {
+			crate::retry_default(|| self.submit_utxo(event)).await?;
 		}
 
-		if let Some(user_bfc_address) = self.get_user_bfc_address(&event.address).await? {
+		if let Some(user_bfc_address) =
+			crate::retry_default(|| self.get_user_bfc_address(&event.address)).await?
+		{
 			// check if transaction has been submitted to be rollbacked
-			if self.is_rollback_output(event.txid, event.index).await? {
+			if crate::retry_default(|| self.is_rollback_output(event.txid, event.index)).await? {
 				return Ok(());
 			}
 			// check if vote for this request has already finished or if the relayer has voted for this request
-			if self.is_vote_finished(&event, user_bfc_address).await? {
+			if crate::retry_default(|| self.is_vote_finished(event, user_bfc_address)).await? {
 				return Ok(());
 			}
-			// a refused deposit is still submitted to blaze above, so it can be rolled back
-			match self.is_accepted_deposit(event).await {
-				Ok(true) => {},
-				Ok(false) => return Ok(()),
-				// skip only this deposit: an error would end `run` and drop the block's later ones
-				Err(error) => {
-					br_primitives::log_and_capture!(
-						error,
-						&self.bfc_client.get_chain_name(),
-						SUB_LOG_TARGET,
-						self.bfc_client.address().await,
-						"❗️ Failed to check deposit {}:{} against its depositor, not polled: {}",
-						rpc_txid(event),
-						event.index,
-						error
-					);
-					return Ok(());
-				},
+			// a refused deposit is still submitted to blaze above, so it can be rolled back. A
+			// lasting error skips only this deposit (run logs it)
+			if !crate::retry_default(|| self.is_accepted_deposit(event)).await? {
+				return Ok(());
 			}
 
 			let tx_request = self.build_transaction(&event, user_bfc_address);

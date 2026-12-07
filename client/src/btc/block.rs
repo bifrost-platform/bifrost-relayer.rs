@@ -71,6 +71,8 @@ where
 	bootstrap_offset: u32,
 	/// The API endpoint for fetching Bitcoin block height.
 	block_height_api: &'static str,
+	/// The HTTP client for `block_height_api`.
+	http_client: reqwest::Client,
 	/// Rotates away from a provider whose head is behind or stuck.
 	head_monitor: HeadMonitor,
 }
@@ -127,6 +129,7 @@ where
 			bootstrap_shared_data,
 			bootstrap_offset,
 			block_height_api,
+			http_client: super::mempool_space_client(),
 			head_monitor: HeadMonitor::new(
 				Duration::from_millis(PROVIDER_STALE_BTC_HEAD_TIMEOUT_MS),
 				BTC_HEAD_LAG_TOLERANCE,
@@ -155,14 +158,18 @@ where
 		// bootstrap scans these blocks, so a reorg replacing any of them must be caught too
 		let tracked = u64::from(self.bootstrap_offset).min(REORG_TRACK_DEPTH as u64 - 1);
 		let (latest_block, blocks) = loop {
-			let latest_block = self.get_block_count().await?;
+			// anchor on the newest block the live loop would already have handled, so bootstrap
+			// scans only blocks at the configured depth and the live loop takes the newer ones
+			// as they confirm, with no gap
+			let latest_block =
+				self.get_block_count().await?.saturating_sub(self.block_confirmations);
 			let tip = self.get_block_hash(latest_block).await?;
 			let blocks = canonical_range(
 				&BTreeMap::new(),
 				latest_block.saturating_sub(tracked),
 				latest_block,
 				tip,
-				1,
+				i32::try_from(self.block_confirmations).unwrap_or(i32::MAX).max(1),
 				|hash| self.header_link(hash),
 			)
 			.await?;
@@ -171,7 +178,7 @@ where
 			}
 			log::warn!(
 				target: LOG_TARGET,
-				"-[{}] ⚠️  Provider served an unconfirmed block {} for #{:?}, retrying",
+				"-[{}] ⚠️  Provider served an unconfirmed or unlinked chain at {} for #{:?}, retrying",
 				sub_display_format(SUB_LOG_TARGET),
 				tip,
 				latest_block
@@ -233,7 +240,7 @@ where
 	/// Fetch the block height from the offchain API.
 	async fn fetch_block_height(&self) -> u64 {
 		loop {
-			match reqwest::get(self.block_height_api).await {
+			match self.http_client.get(self.block_height_api).send().await {
 				Ok(response) => match response.json::<u64>().await {
 					Ok(block_height) => {
 						break block_height;
@@ -327,18 +334,8 @@ where
 	async fn fetch_registration_sets(
 		&self,
 	) -> Result<(BTreeSet<Address<NetworkUnchecked>>, BTreeSet<Address<NetworkUnchecked>>)> {
-		let vault_set: BTreeSet<Address<NetworkUnchecked>> = self
-			.get_vault_addresses()
-			.await?
-			.iter()
-			.map(|s| Address::from_str(s).unwrap())
-			.collect();
-		let refund_set: BTreeSet<Address<NetworkUnchecked>> = self
-			.get_refund_addresses()
-			.await?
-			.iter()
-			.map(|s| Address::from_str(s).unwrap())
-			.collect();
+		let vault_set = parse_addresses(&self.get_vault_addresses().await?);
+		let refund_set = parse_addresses(&self.get_refund_addresses().await?);
 
 		Ok((vault_set, refund_set))
 	}
@@ -398,7 +395,7 @@ where
 			// retried on the next tick
 			log::warn!(
 				target: LOG_TARGET,
-				"-[{}] ⚠️  Provider served an unconfirmed block {} for #{:?}, skipping",
+				"-[{}] ⚠️  Provider served an unconfirmed or unlinked chain at {} for #{:?}, skipping",
 				sub_display_format(SUB_LOG_TARGET),
 				tip,
 				to_block
@@ -579,7 +576,8 @@ where
 /// the end of the tracked window at most).
 /// Found by walking parent links down from `tip`, the hash at `to`: a hosted RPC can keep
 /// serving a replaced block's hash by height, so only `tip` is looked up that way, and `None` is
-/// returned if it has under `min_confirmations` (a replaced block reports -1).
+/// returned if it has under `min_confirmations` (a replaced block reports -1) or a block other
+/// than genesis comes without its parent.
 async fn canonical_range<E, Fut>(
 	tracked: &BTreeMap<u64, BlockHash>,
 	from: u64,
@@ -605,11 +603,36 @@ where
 		blocks.push((height, hash));
 		match (height.checked_sub(1), parent) {
 			(Some(below), Some(parent)) => (height, hash) = (below, parent),
-			_ => break,
+			// only genesis has no parent: anything else would skip the blocks below unscanned
+			(Some(_), None) => return Ok(None),
+			(None, _) => break,
 		}
 	}
 	blocks.reverse();
 	Ok(Some(blocks))
+}
+
+/// Parses the registration pool's address strings. The precompile answers the system vault slot
+/// with an empty string while that vault is absent or pending, so empty strings are skipped;
+/// any other unparseable string is skipped with a warning instead of panicking the task.
+fn parse_addresses(addresses: &[String]) -> BTreeSet<Address<NetworkUnchecked>> {
+	addresses
+		.iter()
+		.filter(|address| !address.is_empty())
+		.filter_map(|address| match Address::from_str(address) {
+			Ok(address) => Some(address),
+			Err(error) => {
+				log::warn!(
+					target: LOG_TARGET,
+					"-[{}] ⚠️  Skipping unparseable vault/refund address {:?}: {}",
+					sub_display_format(SUB_LOG_TARGET),
+					address,
+					error
+				);
+				None
+			},
+		})
+		.collect()
 }
 
 #[cfg(test)]
@@ -670,5 +693,22 @@ mod tests {
 	#[tokio::test]
 	async fn skips_a_tip_off_the_canonical_chain() {
 		assert_eq!(range(&[(12, 3)], 13, &[1, 2, 3, 4], -1).await, None);
+	}
+
+	/// A header without its parent (only genesis has none) must not end the walk early, which
+	/// would skip the blocks below it.
+	#[tokio::test]
+	async fn retries_when_a_header_lacks_its_parent() {
+		// #12's header comes without a parent, so #11 and #10 are never reached
+		assert_eq!(range(&[], 10, &[3, 4], 4).await, None);
+	}
+
+	#[test]
+	fn empty_or_invalid_vault_addresses_are_skipped() {
+		let valid = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
+		// the system vault slot is "" while that vault is absent or pending
+		let parsed = parse_addresses(&[valid.into(), "".into(), "not-an-address".into()]);
+		assert_eq!(parsed.len(), 1);
+		assert!(parsed.contains(&Address::from_str(valid).unwrap()));
 	}
 }

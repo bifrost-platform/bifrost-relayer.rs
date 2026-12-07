@@ -218,7 +218,9 @@ where
 	}
 
 	async fn process_confirmed_log(&self, log: &Log, is_bootstrap: bool) -> Result<()> {
-		let tx_hash = log.transaction_hash.unwrap();
+		let tx_hash = log
+			.transaction_hash
+			.ok_or_else(|| eyre::eyre!("RoundUp log without a transaction hash"))?;
 		let receipt = match self.client.get_transaction_receipt(tx_hash).await? {
 			Some(receipt) => receipt,
 			None => {
@@ -238,7 +240,7 @@ where
 		match self.decode_log(log.clone()).await {
 			Ok(serialized_log) => {
 				let prev_round = serialized_log.roundup.round - U256::from(1);
-				let relay_as = self.relay_as(prev_round).await;
+				let relay_as = self.relay_as(prev_round).await?;
 				if !self.is_selected_relayer(prev_round, relay_as).await? {
 					// do nothing if not selected
 					return Ok(());
@@ -254,8 +256,8 @@ where
 					);
 				}
 
-				match RoundUpEventStatus::from_u8(serialized_log.status) {
-					RoundUpEventStatus::NextAuthorityCommitted => {
+				match RoundUpEventStatus::try_from(serialized_log.status) {
+					Ok(RoundUpEventStatus::NextAuthorityCommitted) => {
 						let roundup_submit = self
 							.build_roundup_submit(
 								serialized_log.roundup.round,
@@ -264,7 +266,15 @@ where
 							.await?;
 						self.broadcast_roundup(roundup_submit, relay_as, is_bootstrap).await?;
 					},
-					RoundUpEventStatus::NextAuthorityRelayed => return Ok(()),
+					Ok(RoundUpEventStatus::NextAuthorityRelayed) => return Ok(()),
+					// the contract never emits another status; skip it rather than panic the task
+					Err(e) => log::warn!(
+						target: &self.client.get_chain_name(),
+						"-[{}] ⚠️  Skipping RoundUp log ({:?}): {}",
+						sub_display_format(SUB_LOG_TARGET),
+						log.transaction_hash,
+						e,
+					),
 				}
 			},
 			Err(e) => {
@@ -412,7 +422,7 @@ where
 		let signatures =
 			self.client.protocol_contracts.socket.get_round_signatures(round).call().await?;
 
-		let mut keyed = Vec::<Signature>::from(signatures)
+		let mut keyed = Vec::<Signature>::try_from(signatures)?
 			.into_iter()
 			.map(|sig| {
 				recover_message(sig, &encode_roundup_param(round, new_relayers))
@@ -433,13 +443,12 @@ where
 			.await?)
 	}
 
-	async fn relay_as(&self, round: U256) -> Address {
+	async fn relay_as(&self, round: U256) -> Result<Address> {
 		let relayer_manager = self.client.protocol_contracts.relayer_manager.as_ref().unwrap();
-		let prev_relayers =
-			relayer_manager.previous_selected_relayers(round, true).call().await.unwrap();
+		let prev_relayers = relayer_manager.previous_selected_relayers(round, true).call().await?;
 		let signers = self.client.signers();
 
-		signers.into_iter().find(|s| prev_relayers.contains(s)).unwrap_or_default()
+		Ok(signers.into_iter().find(|s| prev_relayers.contains(s)).unwrap_or_default())
 	}
 
 	/// Re-read a pending Solana roundup's signatures from BFC.
@@ -767,7 +776,7 @@ where
 				.unwrap_or_default();
 
 			for roundup_submit in pending_submits {
-				let from = self.relay_as(roundup_submit.round - U256::from(1)).await;
+				let from = self.relay_as(roundup_submit.round - U256::from(1)).await?;
 
 				log::info!(
 					target: &self.client.get_chain_name(),

@@ -247,14 +247,12 @@ where
 	}
 
 	async fn process_event(&self, ev: &Event) -> Result<()> {
-		let status = SocketEventStatus::from(ev.status);
-
 		// We only care about three statuses: Requested, Committed,
 		// Rollbacked. Anything else (Accepted/Executed/Reverted) is handled
-		// by the outbound path and ignored here.
-		match status {
-			SocketEventStatus::Requested => self.process_requested(ev).await,
-			SocketEventStatus::Committed | SocketEventStatus::Rollbacked => {
+		// by the outbound path and ignored here, as is an unknown status.
+		match SocketEventStatus::try_from(ev.status) {
+			Ok(SocketEventStatus::Requested) => self.process_requested(ev).await,
+			Ok(SocketEventStatus::Committed | SocketEventStatus::Rollbacked) => {
 				self.process_finalized(ev).await
 			},
 			_ => Ok(()),
@@ -298,7 +296,7 @@ where
 			Into::<u32>::into(FixedBytes::<4>::from(ev.ins_code_chain)) as ChainId;
 		let is_inbound = dst_chain_id == self.bfc_client.chain_id();
 		let is_committed =
-			matches!(SocketEventStatus::from(ev.status), SocketEventStatus::Committed);
+			matches!(SocketEventStatus::try_from(ev.status), Ok(SocketEventStatus::Committed));
 
 		if self.should_skip_finalize_poll(requested_msg_hash).await? {
 			log::debug!(

@@ -6,7 +6,8 @@ RUN apt update && apt install -y protobuf-compiler
 WORKDIR /relayer
 COPY . /relayer
 
-RUN cargo build --release
+# --locked: build exactly the reviewed Cargo.lock, never a newer resolution
+RUN cargo build --release --locked
 
 # 2nd stage: where we run bifrost-relayer binary
 FROM debian:stable-slim

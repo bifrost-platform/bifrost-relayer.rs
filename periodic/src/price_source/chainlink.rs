@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use crate::{price_source::FetchMode, traits::PriceFetcher};
 use alloy::{
 	network::Network,
-	primitives::U256,
+	primitives::{I256, U256},
 	providers::{Provider, WalletProvider, fillers::TxFiller},
 };
 use br_client::eth::EthClient;
@@ -96,10 +96,20 @@ where
 								));
 							}
 
+							// into_raw() would turn a negative answer into a huge U256
+							if price <= I256::ZERO {
+								return Err(eyre!(
+									"Chainlink {} answer is not positive",
+									symbol_str
+								));
+							}
 							let price = price.into_raw();
 							let decimals = contract.decimals().call().await?;
 
-							let price = price * U256::from(10u128.pow((18 - decimals).into()));
+							let scale = 18u8.checked_sub(decimals).ok_or_else(|| {
+								eyre!("Chainlink {} has {} decimals, over 18", symbol_str, decimals)
+							})?;
+							let price = price * U256::from(10u128.pow(scale.into()));
 							let volume = get_chainlink_volume_weight(symbol_str)?;
 
 							Ok(PriceResponse { price, volume })

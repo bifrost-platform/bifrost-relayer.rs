@@ -31,7 +31,7 @@ use br_primitives::{
 };
 
 use crate::{
-	price_source::{FetchMode, PriceFetchers},
+	price_source::{FetchMode, PriceFetchers, volume_weighted_prices},
 	traits::{PeriodicWorker, PriceFetcher},
 };
 
@@ -132,7 +132,9 @@ where
 			.build()
 			.expect("Failed to build HTTP client");
 
-		// Initialize market sources
+		// Initialize market sources. run() re-enters here after an error: start from an empty list
+		// instead of adding another full set of fetchers each time.
+		self.market_sources.clear();
 		let sources = vec![
 			PriceSource::Binance,
 			PriceSource::Bithumb,
@@ -379,44 +381,10 @@ where
 			.collect();
 		let results = futures::future::join_all(futures).await;
 
-		let mut volume_weighted: BTreeMap<String, (U256, U256)> = BTreeMap::new();
-
-		for result in results {
-			if let Ok(tickers) = result {
-				for (symbol, price_response) in &tickers {
-					if !price_response.volume.is_zero() {
-						if let Some(value) = volume_weighted.get_mut(symbol) {
-							value.0 += price_response.price * price_response.volume;
-							value.1 += price_response.volume;
-						} else {
-							volume_weighted.insert(
-								symbol.clone(),
-								(
-									price_response.price * price_response.volume,
-									price_response.volume,
-								),
-							);
-						}
-					}
-				}
-			}
-		}
-
-		if volume_weighted.is_empty() {
+		let prices = volume_weighted_prices(results.iter().flatten());
+		if prices.is_empty() {
 			return Err(std::fmt::Error);
 		}
-
-		Ok(volume_weighted
-			.into_iter()
-			.map(|(symbol, (volume_weighted_sum, total_volume))| {
-				(
-					symbol,
-					PriceResponse {
-						price: volume_weighted_sum / total_volume,
-						volume: total_volume,
-					},
-				)
-			})
-			.collect())
+		Ok(prices)
 	}
 }

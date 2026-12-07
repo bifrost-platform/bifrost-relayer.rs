@@ -1,6 +1,6 @@
 [package]
 name = "bifrost-relayer"
-version = "3.0.4"
+version = "3.1.0"
 description = "The core rust implementation for Bifrost relayer"
 authors = { workspace = true }
 homepage = { workspace = true }
@@ -28,10 +28,16 @@ bitcoincore-rpc = { workspace = true }
 sentry = { workspace = true }
 aws-sdk-kms = { workspace = true }
 aws-config = { workspace = true }
+# Version floor for the rustls 0.23 stack every TLS client uses (see workspace Cargo.toml).
+# It cannot raise rustls 0.21 / rustls-webpki 0.101, still compiled in for the AWS SDK's
+# legacy connector (unused with BehaviorVersion::latest()) and libp2p-tls.
+rustls = { workspace = true }
 sp-core = { workspace = true }
 eyre = { workspace = true }
 url = { workspace = true }
 solana-sdk = { workspace = true }
+# Version floor, as for rustls above.
+rustls-webpki = { workspace = true }
 
 # Bifrost Relayer
 br-cli = { path = "../client/cli", default-features = false }

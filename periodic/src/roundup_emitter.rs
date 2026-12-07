@@ -25,7 +25,7 @@ use br_primitives::{
 	tx::VSPPhase1Metadata,
 	utils::{encode_roundup_param, sub_display_format},
 };
-use eyre::Result;
+use eyre::{Result, eyre};
 
 use crate::traits::PeriodicWorker;
 
@@ -48,6 +48,8 @@ where
 	handle: SpawnTaskHandle,
 	/// Whether to enable debug mode.
 	debug_mode: bool,
+	/// Whether this worker has finished (or skipped) its bootstrap in this process.
+	bootstrapped: bool,
 }
 
 #[async_trait::async_trait]
@@ -61,12 +63,21 @@ where
 	}
 
 	async fn run(&mut self) -> Result<()> {
-		self.current_round = self.get_latest_round().await?;
+		// on the first start only. A re-entry after an error keeps the last round it handled, so
+		// a round change that failed midway (no poll sent, no new signer) is retried below
+		// instead of being taken as handled.
+		if !self.bootstrapped {
+			self.current_round = self.get_latest_round().await?;
+		}
 
-		let should_bootstrap = self.is_before_bootstrap_state(BootstrapState::NormalStart).await;
+		// bootstrap at most once per process: after this worker moved the chains from Phase1 to
+		// Phase2, a restarted bootstrap would wait for Phase1 forever
+		let should_bootstrap =
+			!self.bootstrapped && self.is_before_bootstrap_state(BootstrapState::NormalStart).await;
 		if should_bootstrap {
 			self.bootstrap().await?;
 		}
+		self.bootstrapped = true;
 
 		loop {
 			self.wait_until_next_time().await;
@@ -123,6 +134,7 @@ where
 			bootstrap_shared_data,
 			handle,
 			debug_mode,
+			bootstrapped: false,
 		}
 	}
 
@@ -185,13 +197,17 @@ where
 		Ok(self.client.protocol_contracts.authority.latest_round().call().await?)
 	}
 
-	async fn relay_as(&self, round: U256) -> Address {
-		let relayer_manager = self.client.protocol_contracts.relayer_manager.as_ref().unwrap();
-		let prev_relayers =
-			relayer_manager.previous_selected_relayers(round, true).call().await.unwrap();
+	async fn relay_as(&self, round: U256) -> Result<Address> {
+		let relayer_manager = self
+			.client
+			.protocol_contracts
+			.relayer_manager
+			.as_ref()
+			.ok_or_else(|| eyre!("relayer manager is not configured"))?;
+		let prev_relayers = relayer_manager.previous_selected_relayers(round, true).call().await?;
 		let signers = self.client.signers();
 
-		signers.into_iter().find(|s| prev_relayers.contains(s)).unwrap_or_default()
+		Ok(signers.into_iter().find(|s| prev_relayers.contains(s)).unwrap_or_default())
 	}
 }
 
@@ -230,7 +246,7 @@ where
 		}
 
 		let get_next_poll_round = || async move {
-			let logs = self.get_bootstrap_events().await.unwrap();
+			let logs = self.get_bootstrap_events().await?;
 			if logs.is_empty() {
 				// No RoundUp within the bootstrap window (e.g. rounds that only rotate on
 				// authority set changes), so there is nothing to replay.
@@ -240,11 +256,13 @@ where
 					sub_display_format(SUB_LOG_TARGET),
 					self.current_round,
 				);
-				return self.current_round + U256::from(1);
+				return Ok(self.current_round + U256::from(1));
 			}
 
-			let round_up_events: Vec<RoundUp> =
-				logs.iter().map(|log| log.log_decode::<RoundUp>().unwrap().inner.data).collect();
+			let round_up_events: Vec<RoundUp> = logs
+				.iter()
+				.map(|log| Ok(log.log_decode::<RoundUp>()?.inner.data))
+				.collect::<Result<_>>()?;
 
 			let max_round = round_up_events
 				.iter()
@@ -256,24 +274,26 @@ where
 				.filter(|round_up_event| round_up_event.roundup.round == max_round)
 				.collect();
 
-			let status = RoundUpEventStatus::from_u8(
+			let status = RoundUpEventStatus::try_from(
 				max_events.iter().map(|round_up| round_up.status).max().unwrap(),
-			);
+			)?;
 
-			match status {
+			Ok::<_, eyre::Report>(match status {
 				RoundUpEventStatus::NextAuthorityRelayed => max_round,
 				RoundUpEventStatus::NextAuthorityCommitted => max_round + U256::from(1),
-			}
+			})
 		};
 
-		let mut next_poll_round = get_next_poll_round().await;
+		let mut next_poll_round = get_next_poll_round().await?;
 
 		loop {
-			if next_poll_round == self.current_round + U256::from(1) {
+			// `> current_round`, not `== current_round + 1`: rounds committed after the snapshot
+			// taken in run() would otherwise spin here forever; run() handles them after bootstrap
+			if next_poll_round > self.current_round {
 				// If RoundUp reached to latest round, escape loop
 				break;
-			} else if next_poll_round <= self.current_round {
-				let relay_as = self.relay_as(next_poll_round - U256::from(1)).await;
+			} else {
+				let relay_as = self.relay_as(next_poll_round - U256::from(1)).await?;
 
 				// If RoundUp not reached to latest round, process round_control_poll
 				if self.is_selected_relayer(next_poll_round - U256::from(1)).await? {
@@ -292,7 +312,7 @@ where
 					sub_display_format(SUB_LOG_TARGET),
 				);
 				loop {
-					let new_next_poll_round = get_next_poll_round().await;
+					let new_next_poll_round = get_next_poll_round().await?;
 
 					if next_poll_round < new_next_poll_round {
 						next_poll_round = new_next_poll_round;
