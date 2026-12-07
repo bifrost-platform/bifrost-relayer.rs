@@ -110,7 +110,7 @@ where
 							sleep(Duration::from_secs(1)).await;
 						}
 
-						self.keypair_storage.create_new_keypair().await
+						self.keypair_storage.create_new_keypair().await?
 					};
 					let (call, metadata) = self.build_unsigned_tx(who, pub_key).await?;
 					self.request_send_transaction(call, metadata).await;

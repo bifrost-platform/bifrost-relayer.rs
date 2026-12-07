@@ -1,13 +1,12 @@
 use std::collections::BTreeMap;
 
-use alloy::primitives::utils::parse_ether;
 use eyre::Result;
 use reqwest::{Client, Url};
 use serde::Deserialize;
 
 use br_primitives::periodic::PriceResponse;
 
-use crate::traits::PriceFetcher;
+use crate::{price_source::parse_unsigned_ether, traits::PriceFetcher};
 
 /// The 24h rolling ticker of a single market, from `market/detail/merged`.
 ///
@@ -81,8 +80,8 @@ impl HtxPriceFetcher {
 
 	fn format_tick(tick: &HtxTick) -> Result<PriceResponse> {
 		Ok(PriceResponse {
-			price: parse_ether(&tick.close.to_string())?,
-			volume: parse_ether(&tick.amount.to_string())?,
+			price: parse_unsigned_ether(&tick.close.to_string())?,
+			volume: parse_unsigned_ether(&tick.amount.to_string())?,
 		})
 	}
 }

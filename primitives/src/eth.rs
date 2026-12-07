@@ -115,6 +115,8 @@ pub struct ProviderMetadata {
 	/// Maximum fee in native currency wei the relayer will pay for a single `Hooks.execute()`.
 	/// Hook execution is skipped if the estimated gas cost exceeds this value.
 	pub max_hook_fee: Option<U256>,
+	/// Maximum fee per gas in native currency wei of any relayer transaction.
+	pub max_fee_per_gas: Option<u128>,
 	/// Hook target contract addresses (`Variants.receiver`) whitelisted for feeless hook
 	/// execution. `Hooks.execute()` is called with a zero fee when the receiver is a member.
 	pub feeless_hook_contracts: AddressHashSet,
@@ -150,6 +152,7 @@ impl ProviderMetadata {
 			},
 			is_relay_target: evm_provider.is_relay_target,
 			max_hook_fee: evm_provider.max_hook_fee.map(U256::from),
+			max_fee_per_gas: evm_provider.max_fee_per_gas,
 			feeless_hook_contracts: evm_provider
 				.feeless_hook_contracts
 				.unwrap_or_default()
@@ -418,12 +421,23 @@ pub enum RoundUpEventStatus {
 	NextAuthorityCommitted,
 }
 
-impl RoundUpEventStatus {
-	pub fn from_u8(status: u8) -> Self {
+/// A status value the contracts never emit. It can only come from a faulty or dishonest RPC
+/// answer, so callers skip the log or return an error instead of panicking.
+#[derive(Debug, thiserror::Error)]
+#[error("unknown {kind} status: {value}")]
+pub struct UnknownStatus {
+	pub kind: &'static str,
+	pub value: u8,
+}
+
+impl TryFrom<u8> for RoundUpEventStatus {
+	type Error = UnknownStatus;
+
+	fn try_from(status: u8) -> Result<Self, Self::Error> {
 		match status {
-			9 => RoundUpEventStatus::NextAuthorityRelayed,
-			10 => RoundUpEventStatus::NextAuthorityCommitted,
-			_ => panic!("Unknown roundup event status received: {:?}", status),
+			9 => Ok(RoundUpEventStatus::NextAuthorityRelayed),
+			10 => Ok(RoundUpEventStatus::NextAuthorityCommitted),
+			value => Err(UnknownStatus { kind: "roundup event", value }),
 		}
 	}
 }
@@ -453,9 +467,11 @@ pub enum SocketEventStatus {
 	Rollbacked,
 }
 
-impl From<u8> for SocketEventStatus {
-	fn from(status: u8) -> Self {
-		match status {
+impl TryFrom<u8> for SocketEventStatus {
+	type Error = UnknownStatus;
+
+	fn try_from(status: u8) -> Result<Self, Self::Error> {
+		Ok(match status {
 			0 => SocketEventStatus::None,
 			1 => SocketEventStatus::Requested,
 			2 => SocketEventStatus::Failed,
@@ -465,14 +481,16 @@ impl From<u8> for SocketEventStatus {
 			6 => SocketEventStatus::Rejected,
 			7 => SocketEventStatus::Committed,
 			8 => SocketEventStatus::Rollbacked,
-			_ => panic!("Unknown socket event status received: {:?}", status),
-		}
+			value => return Err(UnknownStatus { kind: "socket event", value }),
+		})
 	}
 }
 
-impl From<&u8> for SocketEventStatus {
-	fn from(value: &u8) -> Self {
-		Self::from(*value)
+impl TryFrom<&u8> for SocketEventStatus {
+	type Error = UnknownStatus;
+
+	fn try_from(value: &u8) -> Result<Self, Self::Error> {
+		Self::try_from(*value)
 	}
 }
 
@@ -532,5 +550,22 @@ pub struct BuiltRelayTransaction<N: Network> {
 impl<N: Network> BuiltRelayTransaction<N> {
 	pub fn new(tx_request: N::TransactionRequest, is_external: bool) -> Self {
 		Self { tx_request, is_external }
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn unknown_statuses_are_errors_not_panics() {
+		assert_eq!(SocketEventStatus::try_from(8u8).unwrap(), SocketEventStatus::Rollbacked);
+		assert!(SocketEventStatus::try_from(9u8).is_err());
+		assert!(SocketEventStatus::try_from(&u8::MAX).is_err());
+		assert!(matches!(
+			RoundUpEventStatus::try_from(10u8),
+			Ok(RoundUpEventStatus::NextAuthorityCommitted)
+		));
+		assert!(RoundUpEventStatus::try_from(8u8).is_err());
 	}
 }

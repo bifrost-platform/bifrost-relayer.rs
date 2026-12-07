@@ -73,8 +73,11 @@ pub async fn relay(config: Configuration) -> Result<TaskManager, ServiceError> {
 		.iter()
 		.find(|p| p.is_native.unwrap_or(false))
 		.expect(INVALID_BIFROST_NATIVENESS);
+	// fail fast at startup: nothing can run without the Bifrost substrate connection
 	let sub_client =
-		initialize_sub_client(native_provider.provider.parse().expect(INVALID_PROVIDER_URL)).await;
+		initialize_sub_client(native_provider.provider.parse().expect(INVALID_PROVIDER_URL))
+			.await
+			.expect(INVALID_PROVIDER_URL);
 
 	// Bitcoin support follows the runtime: enabled iff its BTC pallets are present, in which
 	// case `btc_provider` is mandatory.
