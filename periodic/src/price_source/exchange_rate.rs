@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fmt::Error};
+use std::{collections::BTreeMap, fmt::Error, time::Duration};
 
 use alloy::primitives::U256;
 use br_primitives::periodic::PriceResponse;
@@ -19,25 +19,54 @@ pub async fn convert_currency_to_usd(
 	let fallback_url =
 		format!("https://latest.currency-api.pages.dev/v1/currencies/{}.min.json", currency);
 
-	// Try primary URL first, fallback to secondary if it fails
-	let exchange_rate = match fetch_exchange_rate(client, &primary_url, currency).await {
-		Ok(rate) => rate,
-		Err(_) => fetch_exchange_rate(client, &fallback_url, currency).await?,
-	};
+	// jsDelivr can serve `@latest` from a CDN cache a day behind the other mirror: ask both and
+	// use the newest
+	let (primary, fallback) = tokio::join!(
+		fetch_exchange_rate(client, &primary_url, currency),
+		fetch_exchange_rate(client, &fallback_url, currency)
+	);
+	let exchange_rate = newest_rate([primary, fallback])?;
 
 	convert_amount_with_rate(amount, &exchange_rate)
 }
 
-/// Fetch exchange rate from API endpoint as a string to avoid f64 precision loss.
-async fn fetch_exchange_rate(client: &Client, url: &str, currency: &str) -> Result<String, Error> {
-	let response = client.get(url).send().await.map_err(|_| Error)?;
+/// The rate of the response with the latest `date`. Dates are `YYYY-MM-DD`, so they sort as text;
+/// a response without one sorts first.
+fn newest_rate(
+	responses: impl IntoIterator<Item = Result<(String, String), Error>>,
+) -> Result<String, Error> {
+	responses
+		.into_iter()
+		.flatten()
+		.max_by(|(a, _), (b, _)| a.cmp(b))
+		.map(|(_, rate)| rate)
+		.ok_or(Error)
+}
+
+/// Fetch the `(date, rate)` from an API endpoint, the rate as a string to avoid f64 precision
+/// loss.
+async fn fetch_exchange_rate(
+	client: &Client,
+	url: &str,
+	currency: &str,
+) -> Result<(String, String), Error> {
+	// both mirrors are awaited: a hung one must not hold every conversion for the client's timeout
+	let response = client
+		.get(url)
+		.timeout(Duration::from_secs(5))
+		.send()
+		.await
+		.map_err(|_| Error)?;
 	let data: serde_json::Value = response.json().await.map_err(|_| Error)?;
 
-	data.get(currency)
+	let rate = data
+		.get(currency)
 		.and_then(|currency_obj| currency_obj.get("usd"))
 		.filter(|v| v.is_number())
 		.map(|v| v.to_string())
-		.ok_or(Error)
+		.ok_or(Error)?;
+	let date = data.get("date").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+	Ok((date, rate))
 }
 
 /// Normalize a scientific notation string (e.g. "1.23e-5") into a plain decimal string
@@ -204,6 +233,23 @@ mod tests {
 		assert_eq!(normalize_scientific_notation("1.23e0"), "1.23");
 		assert_eq!(normalize_scientific_notation("0.006734"), "0.006734");
 		assert_eq!(normalize_scientific_notation("123"), "123");
+	}
+
+	#[test]
+	fn newest_rate_prefers_the_latest_date() {
+		let stale = || Ok(("2026-12-17".to_string(), "0.0061684199".to_string()));
+		let fresh = || Ok(("2026-12-18".to_string(), "0.0062074784".to_string()));
+
+		assert_eq!(newest_rate([stale(), fresh()]).unwrap(), "0.0062074784");
+		assert_eq!(newest_rate([fresh(), stale()]).unwrap(), "0.0062074784");
+		// one mirror down: the other is used whatever its date
+		assert_eq!(newest_rate([Err(Error), stale()]).unwrap(), "0.0061684199");
+		// a response without a date loses to a dated one
+		assert_eq!(
+			newest_rate([Ok((String::new(), "1".to_string())), stale()]).unwrap(),
+			"0.0061684199"
+		);
+		assert!(newest_rate([Err(Error), Err(Error)]).is_err());
 	}
 
 	#[test]
