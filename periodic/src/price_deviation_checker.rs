@@ -59,7 +59,7 @@ where
 	pub client: Arc<EthClient<F, P, N>>,
 	/// The time schedule for deviation checks.
 	schedule: Schedule,
-	/// The dedicated source for a specific token (e.g. ExchangeRate for JPYC).
+	/// The fallback for a dedicated token when Chainlink fails (e.g. ExchangeRate for JPYC).
 	dedicated_source: Option<PriceFetchers<F, P, N>>,
 	/// The market sources for fetching current prices (VWAP aggregated).
 	market_sources: Vec<PriceFetchers<F, P, N>>,
@@ -154,7 +154,7 @@ where
 			}
 		}
 
-		// Initialize dedicated source for JPYC (ExchangeRate)
+		// Initialize the fallback source for JPYC (ExchangeRate)
 		if let Ok(fetcher) = PriceFetchers::new(
 			PriceSource::ExchangeRate,
 			None,
@@ -236,16 +236,15 @@ where
 			},
 		};
 
-		// Fetch JPYC price from dedicated source, fallback to VWAP
+		// Fetch JPYC price from Chainlink, falling back to the dedicated source (same order as the
+		// feeder, so the check compares against the price the relayers feed)
 		if let Some(ref source) = self.dedicated_source {
-			match source.get_tickers().await {
+			match self.fetch_vwap_prices(source.mode()).await {
 				Ok(prices) => {
 					market_prices.extend(prices);
 				},
 				Err(_) => {
-					if let Ok(prices) =
-						self.fetch_vwap_prices(FetchMode::Dedicated("JPYC".into())).await
-					{
+					if let Ok(prices) = source.get_tickers().await {
 						market_prices.extend(prices);
 					}
 				},

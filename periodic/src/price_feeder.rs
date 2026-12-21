@@ -45,7 +45,7 @@ where
 	pub client: Arc<EthClient<F, P, N>>,
 	/// The time schedule that represents when to send price feeds.
 	schedule: Schedule,
-	/// The dedicated source for a specific token (e.g. ExchangeRate for JPYC).
+	/// The fallback for a dedicated token when Chainlink fails (e.g. ExchangeRate for JPYC).
 	dedicated_source: Option<PriceFetchers<F, P, N>>,
 	/// The market sources for fetching prices (VWAP aggregated).
 	market_sources: Vec<PriceFetchers<F, P, N>>,
@@ -156,14 +156,15 @@ where
 			},
 		}
 
-		// Fetch Dedicated mode prices from dedicated source (e.g. ExchangeRate for JPYC)
+		// Fetch Dedicated mode prices (e.g. JPYC) from Chainlink first: every relayer reads the same
+		// on-chain answer. The dedicated source (ExchangeRate) is a daily rate behind a CDN cache.
 		if let Some(ref source) = self.dedicated_source {
 			let mode = source.mode();
-			match source.get_tickers().await {
+			match self.fetch_vwap_prices(mode.clone()).await {
 				Ok(price_responses) => {
 					log::info!(
 						target: &self.client.get_chain_name(),
-						"-[{}] ✅ Fetched {} prices from dedicated source (mode: {:?})",
+						"-[{}] ✅ Fetched {} prices from Chainlink (mode: {:?})",
 						sub_display_format(SUB_LOG_TARGET),
 						price_responses.len(),
 						mode
@@ -173,15 +174,15 @@ where
 				Err(_) => {
 					log::warn!(
 						target: &self.client.get_chain_name(),
-						"-[{}] ⚠️  Failed to fetch from dedicated source (mode: {:?}). Retrying with exchange sources.",
+						"-[{}] ⚠️  Failed to fetch from Chainlink (mode: {:?}). Retrying with dedicated source.",
 						sub_display_format(SUB_LOG_TARGET),
 						mode
 					);
-					match self.fetch_vwap_prices(mode.clone()).await {
+					match source.get_tickers().await {
 						Ok(fallback_prices) => {
 							log::info!(
 								target: &self.client.get_chain_name(),
-								"-[{}] ✅ Fetched {} prices from exchange sources (mode: {:?})",
+								"-[{}] ✅ Fetched {} prices from dedicated source (mode: {:?})",
 								sub_display_format(SUB_LOG_TARGET),
 								fallback_prices.len(),
 								mode
@@ -194,7 +195,7 @@ where
 								&self.client.get_chain_name(),
 								SUB_LOG_TARGET,
 								self.client.address().await,
-								"❗️ Failed to fetch prices from exchange sources (mode: {:?}). Skipping this feeding.",
+								"❗️ Failed to fetch prices from dedicated source (mode: {:?}). Skipping this feeding.",
 								mode
 							);
 						},
